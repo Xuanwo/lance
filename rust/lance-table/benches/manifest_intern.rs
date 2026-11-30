@@ -11,7 +11,7 @@
 //! `RowDatasetVersionMeta::Inline` bytes across many fragments.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use deepsize::DeepSizeOf;
+use lance_core::deepsize::DeepSizeOf;
 use prost::Message;
 
 use lance_table::format::pb;
@@ -57,11 +57,15 @@ fn make_uniform_pb_fragments(n: u64, num_fields: usize) -> Vec<pb::DataFragment>
                 file_major_version: 2,
                 file_minor_version: 0,
                 file_size_bytes: 0,
+                file_metadata_size_bytes: 0,
                 base_id: None,
             }],
+            overlays: vec![],
             deletion_file: None,
             row_id_sequence: None,
             physical_rows: 1000,
+            clustering_id: None,
+            metadata: Default::default(),
             last_updated_at_version_sequence: Some(
                 pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
                     version_bytes.clone(),
@@ -133,11 +137,15 @@ fn make_diverse_pb_fragments(
                     file_major_version: 2,
                     file_minor_version: 0,
                     file_size_bytes: 0,
+                    file_metadata_size_bytes: 0,
                     base_id: None,
                 }],
+                overlays: vec![],
                 deletion_file: None,
                 row_id_sequence: None,
                 physical_rows: 1000,
+                clustering_id: None,
+                metadata: Default::default(),
                 last_updated_at_version_sequence: Some(
                     pb::data_fragment::LastUpdatedAtVersionSequence::InlineLastUpdatedAtVersions(
                         version_payloads[version_idx].clone(),
@@ -253,7 +261,7 @@ fn bench_memory(c: &mut Criterion) {
 #[cfg(target_os = "linux")]
 criterion_group!(
     name = benches;
-    config = Criterion::default().with_profiler(pprof::criterion::PProfProfiler::new(100, pprof::criterion::Output::Flamegraph(None)));
+    config = Criterion::default().with_profiler(lance_testing::pprof::PProfProfiler::new(100, lance_testing::pprof::Output::Flamegraph(None)));
     targets = bench_deserialization, bench_memory
 );
 #[cfg(not(target_os = "linux"))]

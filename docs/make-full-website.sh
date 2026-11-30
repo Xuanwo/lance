@@ -13,6 +13,8 @@ Override any repo path with the matching environment variable:
   LANCE_TRINO_REPO
   LANCE_DUCKDB_REPO
   LANCE_HUGGINGFACE_REPO
+  LANCE_CONTEXT_REPO
+  LANCE_FLINK_REPO
 Defaults:
   LANCE_NAMESPACE_REPO=$HOME/oss/lance-namespace
   LANCE_NAMESPACE_IMPLS_REPO=$HOME/oss/lance-namespace-impls
@@ -21,6 +23,8 @@ Defaults:
   LANCE_TRINO_REPO=$HOME/oss/lance-trino
   LANCE_DUCKDB_REPO=$HOME/oss/lance-duckdb
   LANCE_HUGGINGFACE_REPO=$HOME/oss/lance-huggingface
+  LANCE_CONTEXT_REPO=$HOME/oss/lance-context
+  LANCE_FLINK_REPO=$HOME/oss/lance-flink
 EOF
 }
 
@@ -60,6 +64,8 @@ ray_repo_input=${LANCE_RAY_REPO:-$HOME/oss/lance-ray}
 trino_repo_input=${LANCE_TRINO_REPO:-$HOME/oss/lance-trino}
 duckdb_repo_input=${LANCE_DUCKDB_REPO:-$HOME/oss/lance-duckdb}
 huggingface_repo_input=${LANCE_HUGGINGFACE_REPO:-$HOME/oss/lance-huggingface}
+context_repo_input=${LANCE_CONTEXT_REPO:-$HOME/oss/lance-context}
+flink_repo_input=${LANCE_FLINK_REPO:-$HOME/oss/lance-flink}
 
 copy_docs_dir() {
     local source_dir="$1"
@@ -86,6 +92,25 @@ copy_file_if_exists() {
     fi
 
     return 1
+}
+
+copy_duckdb_docs() {
+    local source_dir="$1"
+    local target_dir="$2"
+
+    if [ ! -d "$source_dir" ]; then
+        return 1
+    fi
+
+    rm -rf "$target_dir"
+    mkdir -p "$target_dir"
+    cp "$source_dir/.pages" "$target_dir/.pages"
+    cp "$source_dir/index.md" "$target_dir/index.md"
+    cp "$source_dir/sql.md" "$target_dir/sql.md"
+    cp "$source_dir/rest.md" "$target_dir/rest.md"
+    cp "$source_dir/cloud.md" "$target_dir/cloud.md"
+
+    return 0
 }
 
 resolve_repo_dir() {
@@ -115,6 +140,8 @@ ray_repo=$(resolve_repo_dir "$ray_repo_input")
 trino_repo=$(resolve_repo_dir "$trino_repo_input")
 duckdb_repo=$(resolve_repo_dir "$duckdb_repo_input")
 huggingface_repo=$(resolve_repo_dir "$huggingface_repo_input")
+context_repo=$(resolve_repo_dir "$context_repo_input")
+flink_repo=$(resolve_repo_dir "$flink_repo_input")
 
 "$script_dir/clean-full-website.sh"
 
@@ -207,10 +234,10 @@ while IFS= read -r line; do
     integration_entries+=("$line")
 done < <(sed -n '2,$p' "$docs_src/integrations/.pages")
 
-if copy_docs_dir "$duckdb_repo/docs/src" "$docs_src/integrations/duckdb"; then
+if copy_duckdb_docs "$duckdb_repo/docs" "$docs_src/integrations/duckdb"; then
     integration_entries+=("  - DuckDB: duckdb")
 else
-    warn_missing_repo "Lance DuckDB docs" "$duckdb_repo/docs/src"
+    warn_missing_repo "Lance DuckDB docs" "$duckdb_repo/docs"
 fi
 
 if copy_docs_dir "$huggingface_repo/docs/src" "$docs_src/integrations/huggingface"; then
@@ -244,6 +271,18 @@ if copy_docs_dir "$trino_repo/docs/src" "$docs_src/integrations/trino"; then
     integration_entries+=("  - Trino: trino")
 else
     warn_missing_repo "Lance Trino docs" "$trino_repo/docs/src"
+fi
+
+if copy_docs_dir "$context_repo/docs/src" "$docs_src/integrations/context"; then
+    integration_entries+=("  - Lance Context: context")
+else
+    warn_missing_repo "Lance Context docs" "$context_repo/docs/src"
+fi
+
+if copy_docs_dir "$flink_repo/docs/src" "$docs_src/integrations/flink"; then
+    integration_entries+=("  - Apache Flink: flink")
+else
+    warn_missing_repo "Lance Flink docs" "$flink_repo/docs/src"
 fi
 
 {
@@ -284,6 +323,14 @@ fi
 
 if copy_file_if_exists "$trino_repo/CONTRIBUTING.md" "$docs_src/community/project-specific/trino.md"; then
     project_entries+=("  - Lance Trino: trino.md")
+fi
+
+if copy_file_if_exists "$context_repo/CONTRIBUTING.md" "$docs_src/community/project-specific/context.md"; then
+    project_entries+=("  - Lance Context: context.md")
+fi
+
+if copy_file_if_exists "$flink_repo/CONTRIBUTING.md" "$docs_src/community/project-specific/flink.md"; then
+    project_entries+=("  - Lance Flink: flink.md")
 fi
 
 {

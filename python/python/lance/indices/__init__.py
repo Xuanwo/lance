@@ -10,7 +10,10 @@ from .pq import PqModel
 
 IndexSegmentDescription = _lance.indices.IndexSegmentDescription
 IndexSegment = _lance.indices.IndexSegment
-IndexSegmentPlan = _lance.indices.IndexSegmentPlan
+IndexScanCoverage = _lance.indices.IndexScanCoverage
+IndexScanIvfStatistics = _lance.indices.IndexScanIvfStatistics
+IndexScanSegmentStatistics = _lance.indices.IndexScanSegmentStatistics
+IndexScanStatistics = _lance.indices.IndexScanStatistics
 
 __all__ = [
     "IndicesBuilder",
@@ -19,8 +22,11 @@ __all__ = [
     "IvfModel",
     "IndexFileVersion",
     "IndexSegment",
-    "IndexSegmentPlan",
     "IndexSegmentDescription",
+    "IndexScanCoverage",
+    "IndexScanIvfStatistics",
+    "IndexScanSegmentStatistics",
+    "IndexScanStatistics",
 ]
 
 
@@ -32,7 +38,6 @@ class IndexFileVersion(str, Enum):
 class SupportedDistributedIndices(str, Enum):
     # Scalar index types
     BTREE = "BTREE"
-    BITMAP = "BITMAP"
     INVERTED = "INVERTED"
 
     # Precise vector index types supported by distributed merge
