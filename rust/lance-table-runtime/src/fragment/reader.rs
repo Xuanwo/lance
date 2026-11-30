@@ -51,7 +51,8 @@ impl FileFragment {
     }
 
     /// Like [`Self::open`], sharing per-file open state with the other
-    /// fragments a scan opens with `open_cache`.
+    /// fragments a scan opens with `open_cache`. See [`FragmentOpenCache::new`]
+    /// for an example of sharing a cache across fragments.
     pub async fn open_with_open_cache(
         &self,
         projection: &Schema,
@@ -699,15 +700,16 @@ impl FragmentReader {
         batch_size: u32,
     ) -> Result<ReadBatchFutStream> {
         let total_num_rows = self.num_physical_rows as u32;
+        let params = ReadBatchParams::Ranges(ranges.clone());
+        // Validate physical ranges before subtracting endpoints to count rows.
+        if !params.valid_given_len(total_num_rows as usize) {
+            return Err(Error::invalid_input(format!(
+                "Invalid read params {} for fragment {} with {} addressable rows",
+                params, self.fragment_id, total_num_rows
+            )));
+        }
         let mut num_requested_rows = 0;
-        // Note that row ranges at this point are physical and not logical.
         for range in ranges.as_ref() {
-            if range.end > total_num_rows as u64 {
-                return Err(Error::internal(format!(
-                    "Invalid read of range {:?} for fragment {} with {} addressable rows",
-                    range, self.fragment_id, total_num_rows
-                )));
-            }
             num_requested_rows += range.end - range.start;
         }
 
@@ -754,7 +756,6 @@ impl FragmentReader {
             lance_table::utils::stream::merge_streams(read_streams)
         };
 
-        let params = ReadBatchParams::Ranges(ranges);
         let merged_stream = self
             .merge_overlays(merged_stream, &params, total_num_rows)
             .await?;

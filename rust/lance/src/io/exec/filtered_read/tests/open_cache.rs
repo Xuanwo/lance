@@ -118,6 +118,59 @@ async fn test_concurrent_fragment_opens_share_open_cache_entries() {
     }
 }
 
+#[tokio::test]
+async fn test_filtered_scan_of_wide_fragments() {
+    const NUM_COLUMNS: i32 = 100;
+    const NUM_FRAGMENTS: usize = 8;
+    const ROWS_PER_FRAGMENT: usize = 16;
+    let rows = 0..(NUM_FRAGMENTS * ROWS_PER_FRAGMENT) as i32;
+    let schema = Arc::new(ArrowSchema::new(
+        (0..NUM_COLUMNS)
+            .map(|column| ArrowField::new(format!("c{column}"), DataType::Int32, false))
+            .collect::<Vec<_>>(),
+    ));
+    let columns = (0..NUM_COLUMNS)
+        .map(|column| {
+            Arc::new(Int32Array::from_iter_values(
+                rows.clone().map(|row| row * NUM_COLUMNS + column),
+            )) as ArrayRef
+        })
+        .collect();
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), NUM_FRAGMENTS);
+
+    let batch = dataset
+        .scan()
+        .project(&["c1", "c2"])
+        .unwrap()
+        .filter("c0 % 7 = 0")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected: Vec<_> = rows
+        .filter(|row| row % 7 == 0)
+        .map(|row| (Some(row * NUM_COLUMNS + 1), Some(row * NUM_COLUMNS + 2)))
+        .collect();
+    let mut projected: Vec<_> = batch["c1"]
+        .as_primitive::<Int32Type>()
+        .iter()
+        .zip(batch["c2"].as_primitive::<Int32Type>().iter())
+        .collect();
+    projected.sort_unstable();
+    assert_eq!(projected, expected);
+}
+
 fn sorted_i32(column: &dyn Array) -> Vec<i32> {
     let mut values = column.as_primitive::<Int32Type>().values().to_vec();
     values.sort_unstable();

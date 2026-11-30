@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lance_core::datatypes::Schema;
 use lance_file::reader::ReaderProjection;
@@ -17,9 +17,9 @@ pub(super) struct FileOpenState {
     pub(super) column_indices: Arc<[i32]>,
     pub(super) file_major_version: u32,
     pub(super) file_minor_version: u32,
-    /// The table schema restricted to the fields the file holds.
-    pub(super) data_file_schema: Arc<Schema>,
-    /// `data_file_schema` restricted to the read projection.
+    /// The full file schema, needed only when loading uncached indexed metadata.
+    pub(super) data_file_schema: OnceLock<Arc<Schema>>,
+    /// The file schema restricted to the read projection.
     pub(super) schema_per_file: Arc<Schema>,
     pub(super) field_id_to_column_idx: Arc<BTreeMap<u32, u32>>,
     /// `None` when `schema_per_file` is empty, or when the file's footer
@@ -75,6 +75,24 @@ impl FragmentOpenCache {
     pub(super) const MAX_ENTRIES: usize = 16;
 
     /// Create an empty cache for opens of `manifest`'s files with `projection`.
+    /// Pass that same projection allocation to each fragment open.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::{Result, datatypes::Schema};
+    /// # use lance_table_runtime::{Table, FileFragment, FragReadConfig};
+    /// # use lance_table_runtime::fragment::FragmentOpenCache;
+    /// # async fn open_fragments(table: Arc<Table>, projection: Arc<Schema>) -> Result<()> {
+    /// let cache = FragmentOpenCache::new(table.manifest.clone(), projection.clone());
+    /// for metadata in table.manifest.fragments.iter() {
+    ///     let fragment = FileFragment::new(table.clone(), metadata.clone());
+    ///     let _reader = fragment
+    ///         .open_with_open_cache(&projection, FragReadConfig::default(), &cache)
+    ///         .await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new(manifest: Arc<Manifest>, projection: Arc<Schema>) -> Self {
         Self {
             manifest,
