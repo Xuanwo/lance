@@ -1004,7 +1004,7 @@ mod x86 {
                 unsafe {
                     let mask = (codes.as_ptr().add(group * 2) as *const u16).read_unaligned();
                     let q = _mm512_loadu_ps(ex_query.as_ptr().add(group * 16));
-                    if group % 2 == 0 {
+                    if group.is_multiple_of(2) {
                         acc0 = _mm512_mask_add_ps(acc0, mask, acc0, q);
                     } else {
                         acc1 = _mm512_mask_add_ps(acc1, mask, acc1, q);
@@ -1017,7 +1017,7 @@ mod x86 {
                 let mask = codes[consumed] as u16;
                 unsafe {
                     let q = _mm512_loadu_ps(ex_query.as_ptr().add(full_groups * 16));
-                    if full_groups % 2 == 0 {
+                    if full_groups.is_multiple_of(2) {
                         acc0 = _mm512_mask_add_ps(acc0, mask, acc0, q);
                     } else {
                         acc1 = _mm512_mask_add_ps(acc1, mask, acc1, q);

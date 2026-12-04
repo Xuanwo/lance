@@ -73,7 +73,6 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -152,7 +151,7 @@ impl AnnIndexMetrics {
 /// wakeup latency (~200-600us on large multi-core hosts).
 const INLINE_FIND_PARTITIONS_ELEMENTS: usize = 262_144;
 
-pub(crate) async fn find_partitions_on_cpu(
+pub async fn find_partitions_on_cpu(
     index: Arc<dyn VectorIndex>,
     query: Query,
 ) -> DataFusionResult<(UInt32Array, Float32Array)> {
@@ -166,7 +165,7 @@ pub(crate) async fn find_partitions_on_cpu(
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
-pub(crate) async fn apply_auto_probe_policy(
+pub async fn apply_auto_probe_policy(
     query: &mut Query,
     index: &dyn VectorIndex,
     prefilter: &dyn PreFilter,
@@ -199,10 +198,7 @@ fn check_segment_contract(
     }
 }
 
-pub(crate) fn normalize_query_for_index(
-    index: &dyn VectorIndex,
-    query: Query,
-) -> DataFusionResult<Query> {
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
@@ -1281,6 +1277,8 @@ pub fn new_knn_exec(
     )
 }
 
+type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
+
 // Keep the public constructor's signature and conservative behavior for callers
 // that cannot prove the scanner-level eligibility conditions.
 #[allow(clippy::too_many_arguments)]
@@ -1294,7 +1292,7 @@ pub fn new_knn_exec_with_refinement_cache(
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let opened_indices: Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>> =
+    let opened_indices: OpenedIndicesMap =
         Arc::new(std::sync::Mutex::new(HashMap::with_capacity(indices.len())));
     let mut ivf_node = ANNIvfPartitionExec::try_new(
         dataset.clone(),
@@ -1364,7 +1362,7 @@ pub struct ANNIvfPartitionExec {
 
     /// Query-scoped cache so [`ANNIvfSubIndexExec`] reuses indices already opened
     /// by this node instead of calling `open_vector_index` a second time.
-    opened_indices: Option<Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>>,
+    opened_indices: Option<OpenedIndicesMap>,
 }
 
 impl ANNIvfPartitionExec {
@@ -1634,7 +1632,7 @@ pub struct ANNIvfSubIndexExec {
 
     /// Query-scoped cache shared with [`ANNIvfPartitionExec`] to avoid reopening
     /// each delta index twice per query.
-    opened_indices: Option<Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>>,
+    opened_indices: Option<OpenedIndicesMap>,
 }
 
 impl ANNIvfSubIndexExec {
@@ -3349,6 +3347,7 @@ mod tests {
     use std::any::Any;
 
     use crate::index::DatasetIndexExt;
+    use crate::index::loading::DatasetIndexInternalExt;
     use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
     use arrow::datatypes::Float32Type;
     use arrow_array::{

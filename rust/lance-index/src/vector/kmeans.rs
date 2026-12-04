@@ -2340,19 +2340,26 @@ fn smallest_nprobes(
     };
     let sorted_keys: Vec<u64> = if k <= 64 && k.saturating_mul(8) < n {
         // Bounded max-heap scan: avoids allocating an O(n) pair buffer and
-        // rejects ~98% of centroids with a single predicted-not-taken u64 compare.
+        // rejects ~98% of centroids with a single raw f32 comparison before
+        // packing or touching the heap.
         let mut heap = std::collections::BinaryHeap::with_capacity(k);
         for (idx, &d) in dists[..k].iter().enumerate() {
             heap.push(pack(d, idx));
         }
         let mut worst = *heap.peek().expect("k > 0");
+        let mut worst_f32 = total_order_u32_to_f32((worst >> 32) as u32);
+        let mut worst_is_nan = worst_f32.is_nan();
         for (offset, &d) in dists[k..].iter().enumerate() {
-            let key = pack(d, k + offset);
-            if key < worst {
-                if let Some(mut top) = heap.peek_mut() {
-                    *top = key;
+            if d <= worst_f32 || worst_is_nan || d.is_nan() {
+                let key = pack(d, k + offset);
+                if key < worst {
+                    if let Some(mut top) = heap.peek_mut() {
+                        *top = key;
+                    }
+                    worst = *heap.peek().expect("k > 0");
+                    worst_f32 = total_order_u32_to_f32((worst >> 32) as u32);
+                    worst_is_nan = worst_f32.is_nan();
                 }
-                worst = *heap.peek().expect("k > 0");
             }
         }
         heap.into_sorted_vec()
@@ -4595,13 +4602,9 @@ mod tests {
             let want = k.min(dists.len());
             assert_eq!(ids.len(), want);
             assert_eq!(vals.len(), want);
-            for i in 0..want {
-                assert_eq!(ids.value(i), expected[i].1, "k={k} pos={i}");
-                assert_eq!(
-                    vals.value(i).to_bits(),
-                    expected[i].0.to_bits(),
-                    "k={k} pos={i}"
-                );
+            for (i, &(exp_dist, exp_id)) in expected.iter().enumerate().take(want) {
+                assert_eq!(ids.value(i), exp_id, "k={k} pos={i}");
+                assert_eq!(vals.value(i).to_bits(), exp_dist.to_bits(), "k={k} pos={i}");
             }
         }
     }

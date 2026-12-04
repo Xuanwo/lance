@@ -170,17 +170,24 @@ fn resident_slices<'a>(
     })
 }
 
-fn code_slices<'a>(
-    batch: &'a RecordBatch,
-    need_ex: bool,
-) -> Result<(&'a [u8], Option<&'a [u8]>, usize)> {
+struct CodeSlices<'a> {
+    sign: &'a [u8],
+    ex: Option<&'a [u8]>,
+    ex_code_len: usize,
+}
+
+fn code_slices(batch: &RecordBatch, need_ex: bool) -> Result<CodeSlices<'_>> {
     let sign_fsl = batch
         .column_by_name(RABIT_CODE_COLUMN)
         .ok_or_else(|| Error::internal("partition codes missing sign codes"))?
         .as_fixed_size_list();
     let sign_bytes = sign_fsl.values().as_primitive::<UInt8Type>().values();
     if !need_ex {
-        return Ok((sign_bytes, None, 0));
+        return Ok(CodeSlices {
+            sign: sign_bytes,
+            ex: None,
+            ex_code_len: 0,
+        });
     }
     let ex_fsl = batch
         .column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN)
@@ -188,7 +195,11 @@ fn code_slices<'a>(
         .as_fixed_size_list();
     let ex_code_len = ex_fsl.value_length() as usize;
     let ex_bytes = ex_fsl.values().as_primitive::<UInt8Type>().values();
-    Ok((sign_bytes, Some(ex_bytes), ex_code_len))
+    Ok(CodeSlices {
+        sign: sign_bytes,
+        ex: Some(ex_bytes),
+        ex_code_len,
+    })
 }
 
 fn make_calculator<'a>(
@@ -204,7 +215,7 @@ fn make_calculator<'a>(
         part.row_range.clone(),
         part.translated_row_ids.as_deref(),
     )?;
-    let (sign_bytes, ex_bytes, ex_code_len) = code_slices(part.codes.batch(), need_ex)?;
+    let codes = code_slices(part.codes.batch(), need_ex)?;
     let rotated_centroid =
         rotated_partition_centroid_slice(index.rq_search_cache.as_deref(), part.partition_id);
     let calc = RabitDistCalculator::from_native_raw_query(
@@ -213,9 +224,9 @@ fn make_calculator<'a>(
         raw_query,
         part.dist_q_c,
         rotated_centroid,
-        sign_bytes,
-        ex_bytes,
-        ex_code_len,
+        codes.sign,
+        codes.ex,
+        codes.ex_code_len,
         slices.add_factors,
         slices.scale_factors,
         slices.error_factors,
@@ -575,11 +586,11 @@ async fn search_rabit_constrained_two_stage(
                 let dist = OrderedFloat(exact_dist);
                 if heap.len() < heap_capacity {
                     heap.push(OrderedNode::new(rid, dist));
-                } else if heap.peek().is_some_and(|worst| worst.dist > dist) {
-                    if let Some(mut top) = heap.peek_mut() {
-                        top.id = rid;
-                        top.dist = dist;
-                    }
+                } else if heap.peek().is_some_and(|worst| worst.dist > dist)
+                    && let Some(mut top) = heap.peek_mut()
+                {
+                    top.id = rid;
+                    top.dist = dist;
                 }
             }
         }
@@ -783,7 +794,7 @@ pub(super) async fn search_rabit_direct(
                         miss_positions.push((offset, non_empty[cursor + offset]));
                     }
                 }
-                if miss_positions.len() <= 4 {
+                if miss_positions.len() <= 1 {
                     let resident = resident_handle
                         .loaded_store()
                         .ok_or_else(|| Error::internal("resident store unloaded"))?;
@@ -800,7 +811,7 @@ pub(super) async fn search_rabit_direct(
                         cached_slots[cursor + offset] = Some(loaded);
                     }
                 } else {
-                    let fetched = stream::iter(miss_positions.into_iter())
+                    let fetched = stream::iter(miss_positions)
                         .map(|(offset, (part_id, dist_q_c))| {
                             let idx = index.clone();
                             let res = resident_handle.clone();
@@ -916,20 +927,68 @@ async fn score_direct_parts(
         return Ok(heap);
     }
 
+    // Seed the global top-k bound from the first 256 rows of the closest
+    // partition inline before fanning out across cores, so shards scanning
+    // farther partitions immediately prune against a tight bound instead of
+    // evaluating thousands of far-away ex-codes against `+inf`.
+    let mut part0_start = 0usize;
+    if heap.len() < heap_capacity
+        && let Some(first_part) = loaded_parts.first()
+    {
+        let n0 = first_part.row_range.len();
+        let seed_rows = n0.min(256);
+        let seed_end = if seed_rows == n0 {
+            n0
+        } else {
+            seed_rows - (seed_rows % BATCH_SIZE)
+        };
+        if seed_end > 0 {
+            let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
+            let resident = resident_handle
+                .loaded_store()
+                .ok_or_else(|| Error::internal("resident store unloaded"))?;
+            with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+                let (calc, row_ids, has_tombstones) =
+                    make_calculator(index, raw_query, first_part, resident, approx_mode, need_ex)?;
+                calc.accumulate_topk_range_with_scratch(
+                    0..seed_end,
+                    heap_capacity,
+                    lower_bound,
+                    upper_bound,
+                    row_ids,
+                    mask.as_deref(),
+                    has_tombstones,
+                    None,
+                    &mut heap,
+                    u8_scratch,
+                );
+                Ok(())
+            })?;
+            part0_start = seed_end;
+        }
+    }
+
     // Split both across and within large/skewed partitions along
     // `BATCH_SIZE = 32` boundaries and share the global `k`-th
     // exact bound atomically across all shards.
-    let target_rows = (total_rows / max_scoring_tasks)
+    let remaining_rows = total_rows.saturating_sub(part0_start);
+    if remaining_rows == 0 {
+        return Ok(heap);
+    }
+    let target_rows = (remaining_rows / max_scoring_tasks)
         .max(MIN_SHARD_ROWS)
         .div_ceil(BATCH_SIZE)
         * BATCH_SIZE;
     let mut shards: Vec<(usize, Range<usize>)> = Vec::new();
     for (part_idx, part) in loaded_parts.iter().enumerate() {
         let n = part.row_range.len();
-        if n <= target_rows {
-            shards.push((part_idx, 0..n));
+        let mut s = if part_idx == 0 { part0_start } else { 0 };
+        if s >= n {
+            continue;
+        }
+        if n - s <= target_rows {
+            shards.push((part_idx, s..n));
         } else {
-            let mut s = 0;
             while s < n {
                 let e = (s + target_rows).min(n);
                 shards.push((part_idx, s..e));
@@ -940,7 +999,7 @@ async fn score_direct_parts(
     let task_count = shards.len().min(max_scoring_tasks);
     let mut task_groups: Vec<Vec<(usize, Range<usize>)>> = vec![Vec::new(); task_count];
     let mut task_rows = vec![0usize; task_count];
-    shards.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
+    shards.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.len()));
     for shard in shards {
         let lightest = task_rows
             .iter()
@@ -1159,7 +1218,7 @@ pub(super) async fn search_rabit_direct_batch(
     }
     if !misses.is_empty() {
         let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
-        let fetched = stream::iter(misses.into_iter())
+        let fetched = stream::iter(misses)
             .map(|pid| {
                 let idx = index.clone();
                 let res = resident_handle.clone();
@@ -1218,8 +1277,7 @@ pub(super) async fn search_rabit_direct_batch(
                         part.row_range.clone(),
                         part.translated_row_ids.as_deref(),
                     )?;
-                    let (sign_bytes, ex_bytes, ex_code_len) =
-                        code_slices(part.codes.batch(), need_ex)?;
+                    let codes = code_slices(part.codes.batch(), need_ex)?;
                     let rotated_centroid =
                         rotated_partition_centroid_slice(idx.rq_search_cache.as_deref(), pid);
                     let calc = RabitDistCalculator::from_native_raw_query(
@@ -1228,9 +1286,9 @@ pub(super) async fn search_rabit_direct_batch(
                         rq,
                         dist_q_c,
                         rotated_centroid,
-                        sign_bytes,
-                        ex_bytes,
-                        ex_code_len,
+                        codes.sign,
+                        codes.ex,
+                        codes.ex_code_len,
                         slices.add_factors,
                         slices.scale_factors,
                         slices.error_factors,

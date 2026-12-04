@@ -179,83 +179,112 @@ impl Scanner {
             output_cols.push((DIST_COL, DIST_COL));
         }
 
-        // Deletions require the deletion prefilter; fall back to full plan.
-        if self
+        let (index, index_metric, element_type) = if let Some(cached) = self
             .dataset
-            .manifest
-            .fragments
-            .iter()
-            .any(|f| f.deletion_file.is_some())
+            .get_cached_direct_vector_target(&raw_q.column, raw_q.metric_type)
         {
-            return Ok(None);
-        }
+            (cached.index, cached.index_metric, cached.element_type)
+        } else {
+            // Deletions require the deletion prefilter; fall back to full plan.
+            if self
+                .dataset
+                .manifest
+                .fragments
+                .iter()
+                .any(|f| f.deletion_file.is_some())
+            {
+                return Ok(None);
+            }
 
-        let (vector_type, element_type) = get_vector_type(self.dataset.schema(), &raw_q.column)?;
-        if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
-            return Ok(None);
-        }
+            let (vector_type, element_type) =
+                get_vector_type(self.dataset.schema(), &raw_q.column)?;
+            if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
+                return Ok(None);
+            }
 
-        let column_id = self.dataset.schema().field_id(raw_q.column.as_str())?;
-        let indices = self.dataset.load_indices().await?;
-        let mut selected: Option<(&IndexMetadata, MetricType)> = None;
-        for index in indices.iter().filter(|i| {
-            i.fields.first() == Some(&column_id) && crate::index::segment::index_type_is_known(i)
-        }) {
-            let Some(index_metric) =
-                crate::index::vector::details::metric_type_from_index_metadata(index)
-            else {
+            let column_id = self.dataset.schema().field_id(raw_q.column.as_str())?;
+            let indices = self.dataset.load_indices().await?;
+            let mut selected: Option<(&IndexMetadata, MetricType)> = None;
+            for index in indices.iter().filter(|i| {
+                i.fields.first() == Some(&column_id)
+                    && crate::index::segment::index_type_is_known(i)
+            }) {
+                let Some(index_metric) =
+                    crate::index::vector::details::metric_type_from_index_metadata(index)
+                else {
+                    return Ok(None);
+                };
+                match raw_q.metric_type {
+                    None => {
+                        selected = Some((index, index_metric));
+                        break;
+                    }
+                    Some(user_metric) if user_metric == index_metric => {
+                        selected = Some((index, index_metric));
+                        break;
+                    }
+                    Some(_) => continue,
+                }
+            }
+            let Some((chosen, index_metric)) = selected else {
                 return Ok(None);
             };
-            match raw_q.metric_type {
-                None => {
-                    selected = Some((index, index_metric));
-                    break;
-                }
-                Some(user_metric) if user_metric == index_metric => {
-                    selected = Some((index, index_metric));
-                    break;
-                }
-                Some(_) => continue,
-            }
-        }
-        let Some((chosen, index_metric)) = selected else {
-            return Ok(None);
-        };
 
-        let chosen_name = chosen.name.as_str();
-        // `self.fragments` and `self.index_segments` are both `None` here, so we
-        // can verify single-segment full-dataset coverage directly without cloning
-        // `IndexMetadata` or `RoaringBitmap` or calling `load_indices()` a second time.
-        let mut matched_segment: Option<&IndexMetadata> = None;
-        for idx in indices.iter() {
-            if idx.name == chosen_name {
-                if matched_segment.is_some() {
-                    return Ok(None);
+            let chosen_name = chosen.name.as_str();
+            // `self.fragments` and `self.index_segments` are both `None` here, so we
+            // can verify single-segment full-dataset coverage directly without cloning
+            // `IndexMetadata` or `RoaringBitmap` or calling `load_indices()` a second time.
+            let mut matched_segment: Option<&IndexMetadata> = None;
+            for idx in indices.iter() {
+                if idx.name == chosen_name {
+                    if matched_segment.is_some() {
+                        return Ok(None);
+                    }
+                    matched_segment = Some(idx);
                 }
-                matched_segment = Some(idx);
             }
-        }
-        let Some(segment) = matched_segment else {
-            return Ok(None);
-        };
-        if is_definition_only_segment(segment) {
-            return Ok(None);
-        }
-        let all_frags = self.dataset.table_state.fragment_bitmap.as_ref();
-        if all_frags.is_empty() {
-            return Ok(None);
-        }
-        // Require the single segment's bitmap to match the full dataset fragment
-        // bitmap exactly: this simultaneously proves non-empty index coverage,
-        // zero unindexed fallback fragments, and no per-segment ownership mask.
-        if segment.fragment_bitmap.as_ref() != Some(all_frags) {
-            return Ok(None);
-        }
+            let Some(segment) = matched_segment else {
+                return Ok(None);
+            };
+            if is_definition_only_segment(segment) {
+                return Ok(None);
+            }
+            let all_frags = self.dataset.table_state.fragment_bitmap.as_ref();
+            if all_frags.is_empty() {
+                return Ok(None);
+            }
+            // Require the single segment's bitmap to match the full dataset fragment
+            // bitmap exactly: this simultaneously proves non-empty index coverage,
+            // zero unindexed fallback fragments, and no per-segment ownership mask.
+            if segment.fragment_bitmap.as_ref() != Some(all_frags) {
+                return Ok(None);
+            }
 
-        let stale_rows = self.overlay_stale_vector_rows(std::slice::from_ref(segment))?;
-        if !stale_rows.is_empty() {
-            return Ok(None);
-        }
+            let stale_rows = self.overlay_stale_vector_rows(std::slice::from_ref(segment))?;
+            if !stale_rows.is_empty() {
+                return Ok(None);
+            }
+
+            let index = self
+                .dataset
+                .open_vector_index_from_metadata_for_query(
+                    &raw_q.column,
+                    segment,
+                    &NoOpMetricsCollector,
+                )
+                .await?;
+            if !index.supports_prepared_partition_search() || index.auto_query_parallelism(2) != 1 {
+                return Ok(None);
+            }
+            self.dataset.cache_direct_vector_target(
+                &raw_q.column,
+                segment,
+                index.clone(),
+                index_metric,
+                element_type.clone(),
+            );
+            (index, index_metric, element_type)
+        };
 
         let mut q = raw_q.clone();
         q.metric_type = Some(index_metric);
@@ -277,31 +306,31 @@ impl Scanner {
             )))));
         }
 
-        let index = self
-            .dataset
-            .open_vector_index_from_metadata_for_query(&q.column, segment, &NoOpMetricsCollector)
-            .await?;
-        if !index.supports_prepared_partition_search() || index.auto_query_parallelism(2) != 1 {
-            return Ok(None);
-        }
-
         q = normalize_query_for_index(index.as_ref(), q)?;
         let (partitions, q_c_dists) = find_partitions_on_cpu(index.clone(), q.clone()).await?;
-        let pre_filter: Arc<dyn lance_index::prefilter::PreFilter> = Arc::new(NoFilter);
-        apply_auto_probe_policy(
-            &mut q,
-            index.as_ref(),
-            pre_filter.as_ref(),
-            q_c_dists.values(),
-        )
-        .await?;
+        static STATIC_NO_FILTER: std::sync::LazyLock<Arc<dyn lance_index::prefilter::PreFilter>> =
+            std::sync::LazyLock::new(|| Arc::new(NoFilter));
+        static STATIC_NO_OP_METRICS: std::sync::LazyLock<
+            Arc<dyn lance_index::metrics::MetricsCollector>,
+        > = std::sync::LazyLock::new(|| Arc::new(NoOpMetricsCollector));
+        let pre_filter = STATIC_NO_FILTER.clone();
+        if q.maximum_nprobes != Some(q.minimum_nprobes) {
+            apply_auto_probe_policy(
+                &mut q,
+                index.as_ref(),
+                pre_filter.as_ref(),
+                q_c_dists.values(),
+            )
+            .await?;
+        } else {
+            q.validate_search_effort()?;
+        }
 
         let initial_probes = q.minimum_nprobes.min(partitions.len());
         let max_probes = q
             .maximum_nprobes
             .map_or(partitions.len(), |max| max.min(partitions.len()));
-        let metrics: Arc<dyn lance_index::metrics::MetricsCollector> =
-            Arc::new(NoOpMetricsCollector);
+        let metrics = STATIC_NO_OP_METRICS.clone();
         let stream = index
             .search_partitions(
                 q.clone(),
@@ -320,37 +349,66 @@ impl Scanner {
             return Ok(None);
         }
 
-        // Collect and sort top-k rows by (_distance ASC NULLS LAST, _rowid ASC NULLS LAST),
-        // matching the SortExec in `Scanner::ann`.
-        let mut pairs: Vec<(f32, u64)> = Vec::with_capacity(total_rows);
-        for batch in &batches {
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            let dists = batch
-                .column_by_name(DIST_COL)
-                .ok_or_else(|| Error::internal("vector search batch missing _distance column"))?
-                .as_primitive::<arrow_array::types::Float32Type>()
-                .values();
-            let row_ids = batch
-                .column_by_name(ROW_ID)
-                .ok_or_else(|| Error::internal("vector search batch missing _rowid column"))?
-                .as_primitive::<arrow_array::types::UInt64Type>()
-                .values();
-            pairs.extend(dists.iter().copied().zip(row_ids.iter().copied()));
-        }
-        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let cap = output_limit.map_or(q.k, |lim| q.k.min(lim));
-        pairs.truncate(cap);
+        // Zero-copy fast path when the index already emitted one sorted batch
+        // (always true for `search_rabit_direct` via `global_heap_to_batch`).
+        let (dist_arr, row_id_arr): (ArrayRef, ArrayRef) = if batches.len() == 1
+            && let Some(dist_col) = batches[0].column_by_name(DIST_COL)
+            && let Some(row_id_col) = batches[0].column_by_name(ROW_ID)
+            && {
+                let d = dist_col
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values();
+                let r = row_id_col
+                    .as_primitive::<arrow_array::types::UInt64Type>()
+                    .values();
+                d.windows(2).zip(r.windows(2)).all(|(dw, rw)| {
+                    dw[0]
+                        .total_cmp(&dw[1])
+                        .then_with(|| rw[0].cmp(&rw[1]))
+                        .is_le()
+                })
+            } {
+            let take_len = batches[0].num_rows().min(cap);
+            if take_len == batches[0].num_rows() {
+                (dist_col.clone(), row_id_col.clone())
+            } else {
+                (dist_col.slice(0, take_len), row_id_col.slice(0, take_len))
+            }
+        } else {
+            // Collect and sort top-k rows by (_distance ASC NULLS LAST, _rowid ASC NULLS LAST),
+            // matching the SortExec in `Scanner::ann`.
+            let mut pairs: Vec<(f32, u64)> = Vec::with_capacity(total_rows);
+            for batch in &batches {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let dists = batch
+                    .column_by_name(DIST_COL)
+                    .ok_or_else(|| Error::internal("vector search batch missing _distance column"))?
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values();
+                let row_ids = batch
+                    .column_by_name(ROW_ID)
+                    .ok_or_else(|| Error::internal("vector search batch missing _rowid column"))?
+                    .as_primitive::<arrow_array::types::UInt64Type>()
+                    .values();
+                pairs.extend(dists.iter().copied().zip(row_ids.iter().copied()));
+            }
+            pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            pairs.truncate(cap);
 
-        let mut dists_vec = Vec::with_capacity(pairs.len());
-        let mut row_ids_vec = Vec::with_capacity(pairs.len());
-        for (d, id) in pairs {
-            dists_vec.push(d);
-            row_ids_vec.push(id);
-        }
-        let dist_arr: ArrayRef = Arc::new(Float32Array::from(dists_vec));
-        let row_id_arr: ArrayRef = Arc::new(UInt64Array::from(row_ids_vec));
+            let mut dists_vec = Vec::with_capacity(pairs.len());
+            let mut row_ids_vec = Vec::with_capacity(pairs.len());
+            for (d, id) in pairs {
+                dists_vec.push(d);
+                row_ids_vec.push(id);
+            }
+            (
+                Arc::new(Float32Array::from(dists_vec)),
+                Arc::new(UInt64Array::from(row_ids_vec)),
+            )
+        };
 
         static ROWID_DIST_SCHEMA: std::sync::LazyLock<Arc<ArrowSchema>> =
             std::sync::LazyLock::new(|| {

@@ -1318,7 +1318,7 @@ impl<'a> RabitDistCalculator<'a> {
             return;
         }
         debug_assert_eq!(range_start % BATCH_SIZE, 0);
-        debug_assert!(range_end == n || range_end % BATCH_SIZE == 0);
+        debug_assert!(range_end == n || range_end.is_multiple_of(BATCH_SIZE));
 
         let simd_len = n - (n % BATCH_SIZE);
         let simd_end = range_end.min(simd_len);
@@ -1551,10 +1551,11 @@ impl<'a> RabitDistCalculator<'a> {
                         &mut max_dist,
                         &mut counters,
                     );
-                    if res.len() >= k && max_dist != prev_max {
-                        if let Some(md) = max_dist {
-                            publish_shared_bound(md.0);
-                        }
+                    if res.len() >= k
+                        && max_dist != prev_max
+                        && let Some(md) = max_dist
+                    {
+                        publish_shared_bound(md.0);
                     }
                 }
                 record_rabit_prune_stats(&counters);
@@ -1636,8 +1637,8 @@ impl<'a> RabitDistCalculator<'a> {
             let tile_len = (simd_end - tile_start).min(TILE_ROWS);
             let tile_codes = &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
             if is_exact_lut {
-                for off in 0..tile_len {
-                    tile_f32[off] = self.binary_ip(tile_start + off, code_len);
+                for (off, dst) in tile_f32.iter_mut().enumerate().take(tile_len) {
+                    *dst = self.binary_ip(tile_start + off, code_len);
                 }
             } else if is_accurate {
                 simd::dist_table::sum_4bit_hacc_dist_table_uninit(
@@ -1678,10 +1679,15 @@ impl<'a> RabitDistCalculator<'a> {
             }
             if !is_exact_lut && tile_start + tile_len > simd_cutoff {
                 let adj_start = simd_cutoff.saturating_sub(tile_start);
-                for off in adj_start..tile_len {
+                for (off, dst) in tile_f32
+                    .iter_mut()
+                    .enumerate()
+                    .take(tile_len)
+                    .skip(adj_start)
+                {
                     let id = tile_start + off;
                     if !has_tombstones || row_ids[id] != RowAddress::TOMBSTONE_ROW {
-                        tile_f32[off] = self.binary_ip(id, code_len);
+                        *dst = self.binary_ip(id, code_len);
                     }
                 }
             }
@@ -1767,11 +1773,12 @@ impl<'a> RabitDistCalculator<'a> {
                         &mut max_dist,
                         &mut counters,
                     );
-                    if res.len() >= k && max_dist != prev_max {
-                        if let Some(md) = max_dist {
-                            publish_shared_bound(md.0);
-                            shared_bound = Some(shared_bound.map_or(md.0, |s| s.min(md.0)));
-                        }
+                    if res.len() >= k
+                        && max_dist != prev_max
+                        && let Some(md) = max_dist
+                    {
+                        publish_shared_bound(md.0);
+                        shared_bound = Some(shared_bound.map_or(md.0, |s| s.min(md.0)));
                     }
                 }
             }
@@ -1816,11 +1823,12 @@ impl<'a> RabitDistCalculator<'a> {
                 &mut max_dist,
                 &mut counters,
             );
-            if res.len() >= k && max_dist != prev_max {
-                if let Some(md) = max_dist {
-                    publish_shared_bound(md.0);
-                    shared_bound = Some(shared_bound.map_or(md.0, |s| s.min(md.0)));
-                }
+            if res.len() >= k
+                && max_dist != prev_max
+                && let Some(md) = max_dist
+            {
+                publish_shared_bound(md.0);
+                shared_bound = Some(shared_bound.map_or(md.0, |s| s.min(md.0)));
             }
         }
         record_rabit_prune_stats(&counters);
@@ -1850,7 +1858,7 @@ impl<'a> RabitDistCalculator<'a> {
             return;
         }
         debug_assert_eq!(range_start % BATCH_SIZE, 0);
-        debug_assert!(range_end == n || range_end % BATCH_SIZE == 0);
+        debug_assert!(range_end == n || range_end.is_multiple_of(BATCH_SIZE));
 
         let simd_len = n - (n % BATCH_SIZE);
         let simd_end = range_end.min(simd_len);
@@ -1930,8 +1938,8 @@ impl<'a> RabitDistCalculator<'a> {
             let tile_len = (simd_end - tile_start).min(TILE_ROWS);
             let tile_codes = &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
             if is_exact_lut {
-                for off in 0..tile_len {
-                    tile_f32[off] = self.binary_ip(tile_start + off, code_len);
+                for (off, dst) in tile_f32.iter_mut().enumerate().take(tile_len) {
+                    *dst = self.binary_ip(tile_start + off, code_len);
                 }
             } else if is_wide {
                 simd::dist_table::sum_4bit_dist_table_u32_uninit(
@@ -1960,10 +1968,15 @@ impl<'a> RabitDistCalculator<'a> {
             }
             if !is_exact_lut && tile_start + tile_len > simd_cutoff {
                 let adj_start = simd_cutoff.saturating_sub(tile_start);
-                for off in adj_start..tile_len {
+                for (off, dst) in tile_f32
+                    .iter_mut()
+                    .enumerate()
+                    .take(tile_len)
+                    .skip(adj_start)
+                {
                     let id = tile_start + off;
                     if !has_tombstones || row_ids[id] != RowAddress::TOMBSTONE_ROW {
-                        tile_f32[off] = self.binary_ip(id, code_len);
+                        *dst = self.binary_ip(id, code_len);
                     }
                 }
             }
@@ -2012,8 +2025,7 @@ impl<'a> RabitDistCalculator<'a> {
             tile_start += tile_len;
         }
 
-        for id in simd_end..range_end {
-            let rid = row_ids[id];
+        for (id, &rid) in row_ids.iter().enumerate().take(range_end).skip(simd_end) {
             if has_tombstones && rid == RowAddress::TOMBSTONE_ROW {
                 continue;
             }

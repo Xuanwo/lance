@@ -125,8 +125,27 @@ pub(crate) struct OpenedVectorIndexEntry {
     env: OpenedVectorIndexEnvKey,
 }
 
-pub(crate) type OpenedVectorIndexCache =
-    Arc<RwLock<HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>>>;
+#[derive(Clone)]
+pub(crate) struct DirectVectorSearchTarget {
+    pub(crate) index: Arc<dyn VectorIndex>,
+    pub(crate) index_metric: lance_linalg::distance::MetricType,
+    pub(crate) element_type: DataType,
+    key: OpenedVectorIndexKey,
+    manifest_ptr: usize,
+    manifest_version: u64,
+    object_store_ptr: usize,
+    session_ptr: usize,
+    index_cache_ptr: usize,
+    env: OpenedVectorIndexEnvKey,
+}
+
+#[derive(Default)]
+pub(crate) struct OpenedVectorIndexCacheInner {
+    by_key: HashMap<OpenedVectorIndexKey, OpenedVectorIndexEntry>,
+    direct_targets: HashMap<String, DirectVectorSearchTarget>,
+}
+
+pub(crate) type OpenedVectorIndexCache = Arc<RwLock<OpenedVectorIndexCacheInner>>;
 
 // Cache keys for different index types
 #[derive(Debug, Clone)]
@@ -1264,6 +1283,88 @@ impl Dataset {
             .await
     }
 
+    /// Fast snapshot-validated lookup for single-segment full-coverage direct
+    /// vector search on `column`, bypassing `load_indices()`, protobuf metric
+    /// decoding, and bitmap validation on warm queries.
+    pub(crate) fn get_cached_direct_vector_target(
+        &self,
+        column: &str,
+        requested_metric: Option<lance_linalg::distance::MetricType>,
+    ) -> Option<DirectVectorSearchTarget> {
+        if self.index_cache.capacity_bytes() == Some(0) {
+            return None;
+        }
+        let env = OpenedVectorIndexEnvKey::current();
+        let manifest_ptr = Arc::as_ptr(&self.manifest) as usize;
+        let manifest_version = self.manifest.version;
+        let object_store_ptr = Arc::as_ptr(&self.table_state.object_store) as usize;
+        let session_ptr = Arc::as_ptr(&self.session) as usize;
+        let index_cache_ptr = Arc::as_ptr(&self.index_cache) as usize;
+        let guard = self
+            .opened_vector_indices
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let target = guard.direct_targets.get(column)?;
+        if target.manifest_ptr == manifest_ptr
+            && target.manifest_version == manifest_version
+            && target.object_store_ptr == object_store_ptr
+            && target.session_ptr == session_ptr
+            && target.index_cache_ptr == index_cache_ptr
+            && target.env == env
+            && requested_metric.is_none_or(|m| m == target.index_metric)
+            && guard
+                .by_key
+                .get(&target.key)
+                .is_some_and(|e| e.state_weak.strong_count() > 0)
+        {
+            return Some(target.clone());
+        }
+        None
+    }
+
+    pub(crate) fn cache_direct_vector_target(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        index: Arc<dyn VectorIndex>,
+        index_metric: lance_linalg::distance::MetricType,
+        element_type: DataType,
+    ) {
+        if self.index_cache.capacity_bytes() == Some(0) {
+            return;
+        }
+        let key = OpenedVectorIndexKey {
+            uuid: index_meta.uuid,
+            base_id: index_meta.base_id,
+        };
+        let mut guard = self
+            .opened_vector_indices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard
+            .by_key
+            .get(&key)
+            .is_some_and(|e| e.state_weak.strong_count() > 0)
+        {
+            return;
+        }
+        guard.direct_targets.insert(
+            column.to_string(),
+            DirectVectorSearchTarget {
+                index,
+                index_metric,
+                element_type,
+                key,
+                manifest_ptr: Arc::as_ptr(&self.manifest) as usize,
+                manifest_version: self.manifest.version,
+                object_store_ptr: Arc::as_ptr(&self.table_state.object_store) as usize,
+                session_ptr: Arc::as_ptr(&self.session) as usize,
+                index_cache_ptr: Arc::as_ptr(&self.index_cache) as usize,
+                env: OpenedVectorIndexEnvKey::current(),
+            },
+        );
+    }
+
     /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
     /// handle cached on this [`Dataset`] snapshot, avoiding per-query
     /// `ScanScheduler` spawning and file reopening on warm searches.
@@ -1346,7 +1447,7 @@ impl Dataset {
                     .opened_vector_indices
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(cached) = guard.get(&live_key) {
+                if let Some(cached) = guard.by_key.get(&live_key) {
                     if cached.state_weak.strong_count() > 0
                         && cached.manifest_ptr == manifest_ptr
                         && cached.manifest_version == manifest_version
@@ -1367,9 +1468,36 @@ impl Dataset {
                     .opened_vector_indices
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                guard.remove(&live_key);
+                guard.by_key.remove(&live_key);
+                guard.direct_targets.retain(|_, t| t.key != live_key);
             }
         }
+        // Box the cold/reconstruct path so callers keep small async state
+        // machines and the warm live-cache hit above stays zero-allocation.
+        Box::pin(self.open_vector_index_from_metadata_slow(
+            column,
+            index_meta,
+            staged,
+            purpose,
+            metrics,
+            can_reuse_live,
+            live_key,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_vector_index_from_metadata_slow(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+        metrics: &dyn MetricsCollector,
+        can_reuse_live: bool,
+        live_key: OpenedVectorIndexKey,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        let uuid = &index_meta.uuid;
         let object_store = self.object_store_for_index(index_meta).await?;
         let index_dir = self.indice_files_dir(index_meta)?;
         let index_file = index_dir
@@ -1444,7 +1572,7 @@ impl Dataset {
                     .opened_vector_indices
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                guard.insert(
+                guard.by_key.insert(
                     live_key,
                     OpenedVectorIndexEntry {
                         index: index.clone(),
@@ -1775,7 +1903,7 @@ impl Dataset {
                     .opened_vector_indices
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                guard.insert(
+                guard.by_key.insert(
                     live_key,
                     OpenedVectorIndexEntry {
                         index: index.clone(),
