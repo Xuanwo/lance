@@ -599,14 +599,7 @@ fn global_heap_to_batch(
     metrics: &dyn MetricsCollector,
 ) -> Result<RecordBatch> {
     let _result_timer = IndexTimer::new(metrics, IndexTiming::ResultMaterialize);
-    let mut nodes = heap.into_vec();
-    nodes.sort_unstable_by(|a, b| a.dist.0.total_cmp(&b.dist.0).then_with(|| a.id.cmp(&b.id)));
-    let mut dists = Vec::with_capacity(nodes.len());
-    let mut row_ids = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        dists.push(node.dist.0);
-        row_ids.push(node.id);
-    }
+    let (row_ids, dists): (Vec<_>, Vec<_>) = heap.into_iter().map(|r| (r.id, r.dist.0)).unzip();
     Ok(RecordBatch::try_new(
         VECTOR_RESULT_SCHEMA.clone(),
         vec![
