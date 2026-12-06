@@ -256,6 +256,7 @@ use crate::encodings::logical::fixed_size_list::StructuralFixedSizeListScheduler
 use crate::encodings::logical::list::StructuralListScheduler;
 use crate::encodings::logical::map::StructuralMapScheduler;
 use crate::encodings::logical::primitive::StructuralPrimitiveFieldScheduler;
+pub use crate::encodings::logical::primitive::fast_take::{FastTakeCache, FastTakeOutcome};
 use crate::encodings::logical::r#struct::{StructuralStructDecoder, StructuralStructScheduler};
 use crate::format::metadata;
 use crate::format::pb::{self, column_encoding};
@@ -427,6 +428,20 @@ fn default_cache_repetition_index() -> bool {
     static DEFAULT_CACHE_REPETITION_INDEX: OnceLock<bool> = OnceLock::new();
     *DEFAULT_CACHE_REPETITION_INDEX
         .get_or_init(|| parse_env_as_bool(ENV_LANCE_READ_CACHE_REPETITION_INDEX, true))
+}
+
+fn structural_batch_decode_spawn_mode() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var(ENV_LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE)
+            .ok()
+            .as_deref()
+        {
+            Some("always") => Some(true),
+            Some("never") => Some(false),
+            _ => None,
+        }
+    })
 }
 
 fn inline_scheduling_threshold() -> u64 {
@@ -1341,15 +1356,21 @@ impl DecodeBatchScheduler {
         };
         let arrow_schema = ArrowSchema::from(schema);
         let root_fields = arrow_schema.fields().clone();
-        let root_type = DataType::Struct(root_fields.clone());
-        let mut root_field = Field::try_from(&ArrowField::new("root", root_type, false))?;
-        // root_field.children and schema.fields should be identical at this point but the latter
-        // has field ids and the former does not.  This line restores that.
-        // TODO:  Is there another way to create the root field without forcing a trip through arrow?
-        root_field.children.clone_from(&schema.fields);
-        root_field
-            .metadata
-            .insert("__lance_decoder_root".to_string(), "true".to_string());
+        let mut root_metadata = std::collections::HashMap::with_capacity(1);
+        root_metadata.insert("__lance_decoder_root".to_string(), "true".to_string());
+        let root_field = Field {
+            name: "root".to_string(),
+            id: -1,
+            parent_id: -1,
+            logical_type: lance_core::datatypes::LogicalType::from("struct"),
+            metadata: root_metadata,
+            encoding: None,
+            nullable: false,
+            children: schema.fields.clone(),
+            dictionary: None,
+            unenforced_primary_key_position: None,
+            unenforced_clustering_key_position: None,
+        };
 
         if column_infos.is_empty() || column_infos[0].is_structural() {
             let mut column_iter = ColumnInfoIter::new(column_infos.to_vec(), column_indices);
@@ -2365,11 +2386,16 @@ impl StructuralBatchDecodeStream {
                 }
             }
         }
-        let mut loaded = stream::iter(pages)
-            .map(|page| page.0)
-            .buffered(PAGE_LOAD_CONCURRENCY);
-        while let Some(page) = loaded.next().await {
-            self.root_decoder.accept_page(page?)?;
+        if pages.len() == 1 {
+            let page = pages.pop().unwrap().0.await?;
+            self.root_decoder.accept_page(page)?;
+        } else {
+            let mut loaded = stream::iter(pages)
+                .map(|page| page.0)
+                .buffered(PAGE_LOAD_CONCURRENCY);
+            while let Some(page) = loaded.next().await {
+                self.root_decoder.accept_page(page?)?;
+            }
         }
         // Preserve the earlier page-load error if scheduling also failed later.
         if let Some(error) = scheduling_error {
@@ -2896,12 +2922,8 @@ async fn create_scheduler_decoder(
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
 
     let is_structural = column_infos[0].is_structural();
-    let mode = std::env::var(ENV_LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE);
-    let spawn_structural_batch_decode_tasks = match mode.ok().as_deref() {
-        Some("always") => true,
-        Some("never") => false,
-        _ => is_range_request,
-    };
+    let spawn_structural_batch_decode_tasks =
+        structural_batch_decode_spawn_mode().unwrap_or(is_range_request);
 
     let (tx, rx) = mpsc::unbounded_channel();
 

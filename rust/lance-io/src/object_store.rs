@@ -1759,6 +1759,7 @@ impl ObjectStore {
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
+                .with_in_memory(self.scheme == "memory")
                 .with_io_parallelism(io_parallelism),
             )),
         }
@@ -1870,6 +1871,7 @@ impl ObjectStore {
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
+                .with_in_memory(self.scheme == "memory")
                 .with_io_parallelism(io_parallelism),
             )),
         }

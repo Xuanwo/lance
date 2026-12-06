@@ -266,6 +266,11 @@ impl MiniBlockChunkIndex {
         self.byte_starts.num_chunks()
     }
 
+    /// Whether this chunk index represents a flat (non-nested) page where row == item.
+    pub fn is_flat(&self) -> bool {
+        !matches!(self.rows, RowMapping::Nested(_))
+    }
+
     /// Absolute byte range of chunk `i` within the file.
     pub fn byte_range(&self, i: usize) -> Range<u64> {
         let (start, end) = self.byte_starts.get_pair(i);

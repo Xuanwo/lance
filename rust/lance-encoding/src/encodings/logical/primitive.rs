@@ -38,6 +38,7 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
+pub(crate) mod fast_take;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
@@ -167,9 +168,17 @@ impl PageInitializationBuffers {
     }
 }
 
+/// Byte ranges plus a completion callback produced by
+/// [`StructuralPageScheduler::plan_decode_ranges_sync`], allowing callers to
+/// coalesce I/O across multiple pages and columns into a single request.
+pub(crate) struct PlannedPageDecode {
+    pub(crate) byte_ranges: Vec<Range<u64>>,
+    pub(crate) decode: Box<dyn FnOnce(Vec<Bytes>) -> Result<DecodedPage> + Send>,
+}
+
 /// A trait for figuring out how to schedule the data within
 /// a single page.
-trait StructuralPageScheduler: std::fmt::Debug + Send {
+trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
     /// Attach the reader's file-scoped cache for independently cached value data.
     /// Legacy schedulers keep their existing initialization-only cache behavior.
     fn set_cache(&mut self, _cache: Arc<LanceCache>) {}
@@ -215,6 +224,26 @@ trait StructuralPageScheduler: std::fmt::Debug + Send {
     /// Note: this sharding is for splitting up very large pages into smaller reads to
     /// avoid buffering too much data in memory.  It is not related to the batch size or
     /// compute units in any way.
+    /// Attempt to read and decode `ranges` synchronously into a single [`DecodedPage`]
+    /// without constructing a [`StructuralPageDecoder`] or entering the async I/O queue.
+    ///
+    /// Returns `None` when any I/O is not synchronously available or when this page
+    /// layout does not support direct synchronous decoding.
+    fn try_decode_ranges_sync(
+        &self,
+        _ranges: &[Range<u64>],
+        _io: &dyn EncodingsIo,
+    ) -> Option<Result<DecodedPage>> {
+        None
+    }
+
+    /// Plan the byte ranges required to decode `ranges` and return a callback
+    /// that decodes the page from those exact buffers, enabling cross-page and
+    /// cross-column I/O coalescing.
+    fn plan_decode_ranges_sync(&self, _ranges: &[Range<u64>]) -> Option<Result<PlannedPageDecode>> {
+        None
+    }
+
     fn schedule_ranges(
         &self,
         ranges: &[Range<u64>],

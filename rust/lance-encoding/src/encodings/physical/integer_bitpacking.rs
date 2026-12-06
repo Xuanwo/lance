@@ -66,7 +66,9 @@ pub fn validate_leaf_type(encoding: &CompressiveEncoding, ty: &DataType) -> Resu
     Ok(())
 }
 
-trait Word: ArrowNativeType + BitPackingUninit + Pod + PrimInt + WrappingAdd + WrappingSub {
+pub(crate) trait Word:
+    ArrowNativeType + BitPackingUninit + Pod + PrimInt + WrappingAdd + WrappingSub
+{
     fn from_bits(value: u64) -> Self;
     fn bits(self) -> u64;
 }
@@ -614,11 +616,18 @@ impl<'a, T: Word> Chunk<'a, T> {
 
     fn decode(self, selection: Range<usize>) -> Vec<T> {
         let mut output = Vec::with_capacity(selection.len());
+        self.decode_into(selection, &mut output);
+        output
+    }
+
+    fn decode_into(self, selection: Range<usize>, output: &mut Vec<T>) {
         if selection.is_empty() {
-            return output;
+            return;
         }
         match self.frame {
-            Frame::For { base } if self.width == 0 => output.resize(selection.len(), base),
+            Frame::For { base } if self.width == 0 => {
+                output.resize(output.len() + selection.len(), base);
+            }
             Frame::For { base } => match &self.residuals {
                 Residuals::FastLanes(words)
                     if selection.len() as u64 > InlineBitpacking::SPARSE_UNPACK_THRESHOLD =>
@@ -649,7 +658,7 @@ impl<'a, T: Word> Chunk<'a, T> {
                 ));
                 if self.width == 0 {
                     let mut value = first;
-                    output.resize_with(selection.len(), || {
+                    output.resize_with(output.len() + selection.len(), || {
                         let current = value;
                         value = value.wrapping_add(&reference_delta);
                         current
@@ -667,7 +676,7 @@ impl<'a, T: Word> Chunk<'a, T> {
                                 reference_delta,
                                 unpacked[residual_range].iter().copied(),
                                 selection.start,
-                                &mut output,
+                                output,
                             );
                         }
                         Residuals::FastLanes(words) => append_delta(
@@ -675,20 +684,19 @@ impl<'a, T: Word> Chunk<'a, T> {
                             reference_delta,
                             residual_range.map(|index| self.fastlanes_residual(words, index)),
                             selection.start,
-                            &mut output,
+                            output,
                         ),
                         Residuals::Consecutive(bytes) => append_delta(
                             first,
                             reference_delta,
                             consecutive_residuals::<T>(bytes, self.width, residual_range),
                             selection.start,
-                            &mut output,
+                            output,
                         ),
                     }
                 }
             }
         }
-        output
     }
 }
 
@@ -727,6 +735,29 @@ impl IntegerMiniBlockDecompressor {
         Ok(Self { bits_per_value })
     }
 
+    pub(crate) fn append_selected<T: Word>(
+        data: &[u8],
+        num_values: u64,
+        selection: Range<u64>,
+        output: &mut Vec<T>,
+    ) -> Result<()> {
+        if !(1..=ELEMS_PER_CHUNK).contains(&num_values) {
+            return Err(Error::corrupt_file_named(
+                CODEC,
+                format!("invalid chunk count {num_values}, expected 1..={ELEMS_PER_CHUNK}"),
+            ));
+        }
+        if selection.start > selection.end || selection.end > num_values {
+            return Err(Error::corrupt_file_named(
+                CODEC,
+                format!("selection {selection:?} exceeds {num_values} values"),
+            ));
+        }
+        Chunk::<T>::parse(data, num_values as usize)?
+            .decode_into(selection.start as usize..selection.end as usize, output);
+        Ok(())
+    }
+
     fn decode<T: Word>(
         &self,
         data: &[u8],
@@ -744,6 +775,10 @@ impl IntegerMiniBlockDecompressor {
 }
 
 impl MiniBlockDecompressor for IntegerMiniBlockDecompressor {
+    fn integer_bitpacking_width(&self) -> Option<u32> {
+        Some(self.bits_per_value)
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         self.decompress_range(data, num_values, 0..num_values)
     }

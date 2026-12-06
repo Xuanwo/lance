@@ -426,6 +426,21 @@ impl Reader for LocalObjectReader {
         })
     }
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        let len = match buffer_length(&range) {
+            Ok(len) => len,
+            Err(err) => return Some(Err(err)),
+        };
+        let bytes = read_cached(&self.file, range.start, len, &self.nowait_unsupported)?;
+        let result = Ok(bytes);
+        let metrics = self.io_tracker.begin_io("get");
+        metrics.record(&result, len as u64);
+        self.io_tracker
+            .record_read_ref("get_range", &self.path, len as u64, Some(range));
+        Some(result)
+    }
+
     /// Reads a range of data.
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
@@ -469,7 +484,7 @@ impl Reader for LocalObjectReader {
 
             metrics.record(&result, len as u64);
             if result.is_ok() {
-                io_tracker.record_read("get_range", path, len as u64, Some(range));
+                io_tracker.record_read_ref("get_range", &path, len as u64, Some(range));
             }
 
             result

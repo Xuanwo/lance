@@ -2262,6 +2262,50 @@ impl MiniBlockDecompressor for RleDecompressor {
 }
 
 impl BlockDecompressor for RleDecompressor {
+    fn decompress_single_u16(
+        &self,
+        data: &LanceBuffer,
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if self.bits_per_value != 16
+            || self.run_length_width != RunLengthWidth::U8
+            || !self.values.is_identity()
+            || !self.run_lengths.is_identity()
+        {
+            return None;
+        }
+        if (index as u64) >= num_values {
+            return Some(Err(Error::corrupt_file_named(
+                "rle",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        let (values_buffer, lengths_buffer) = match parse_rle_block_frame(data) {
+            Ok(parts) => parts,
+            Err(err) => return Some(Err(err)),
+        };
+        let num_runs = lengths_buffer.len();
+        if values_buffer.len() != num_runs * 2 {
+            return None;
+        }
+        let target = index as u64;
+        let mut cursor = 0u64;
+        for (run_idx, &len) in lengths_buffer.as_ref().iter().enumerate() {
+            let next = cursor + u64::from(len);
+            if target < next {
+                let bytes = values_buffer.as_ref();
+                let off = run_idx * 2;
+                return Some(Ok(u16::from_le_bytes([bytes[off], bytes[off + 1]])));
+            }
+            cursor = next;
+        }
+        Some(Err(Error::corrupt_file_named(
+            "rle",
+            format!("RLE block ended at {cursor} values before requested index {index}"),
+        )))
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "RLE")?;
         let (values_buffer, lengths_buffer) = parse_rle_block_frame(&data)?;

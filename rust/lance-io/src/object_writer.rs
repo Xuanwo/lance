@@ -858,6 +858,10 @@ struct WritingState {
     metrics: IoMetricsGuard,
 }
 
+/// Buffer capacity for [`LocalWriter`] to coalesce small writes and 64-byte
+/// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
+const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
+
 impl LocalWriter {
     pub fn new(
         file: tokio::fs::File,
@@ -869,7 +873,7 @@ impl LocalWriter {
             path,
             fsync: false,
             state: LocalWriteState::Writing(Box::new(WritingState {
-                writer: tokio::io::BufWriter::new(file),
+                writer: tokio::io::BufWriter::with_capacity(LOCAL_WRITER_BUFFER_CAPACITY, file),
                 cursor: 0,
                 temp_path,
                 metrics: io_tracker.begin_io("put"),
@@ -991,6 +995,35 @@ impl AsyncWrite for LocalWriter {
         }
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<std::result::Result<usize, std::io::Error>> {
+        if let LocalWriteState::Writing(state) = &mut self.state {
+            let total_len = bufs
+                .iter()
+                .try_fold(0usize, |acc, slice| acc.checked_add(slice.len()));
+            if total_len.is_none_or(|len| len > usize::MAX - state.cursor) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!("file size exceeds usize::MAX at offset {}", state.cursor),
+                )));
+            }
+            let poll = Pin::new(&mut state.writer).poll_write_vectored(cx, bufs);
+            if let Poll::Ready(Ok(n)) = &poll {
+                state.cursor += *n;
+            }
+            poll
+        } else {
+            Poll::Ready(Err(Self::already_closed_err(&self.path)))
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        matches!(self.state, LocalWriteState::Writing(_))
+    }
+
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1065,6 +1098,10 @@ impl Writer for LocalWriter {
             LocalWriteState::Done(result) => Ok(result.size),
             LocalWriteState::Poisoned => Err(Self::poisoned_err(&self.path).into()),
         }
+    }
+
+    fn needs_batch_flush(&self) -> bool {
+        false
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {

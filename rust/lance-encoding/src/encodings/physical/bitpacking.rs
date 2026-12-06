@@ -1942,6 +1942,75 @@ impl BlockDecompressor for OutOfLineBitpacking {
         })
     }
 
+    fn decompress_single_u16(
+        &self,
+        data: &LanceBuffer,
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if self.uncompressed_bit_width != 16 || self.compressed_bit_width > 16 {
+            return None;
+        }
+        let num_values_usize = match usize::try_from(num_values) {
+            Ok(n) => n,
+            Err(_) => {
+                return Some(Err(Error::invalid_input(
+                    "Out-of-line bitpacking cardinality does not fit usize",
+                )));
+            }
+        };
+        if index >= num_values_usize {
+            return Some(Err(Error::corrupt_file_named(
+                "out-of-line bitpacking",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        let [raw_tail_bytes, padded_tail_bytes] = match out_of_line_payload_byte_lengths(
+            num_values,
+            self.uncompressed_bit_width,
+            self.compressed_bit_width,
+        ) {
+            Ok(lengths) => lengths,
+            Err(err) => return Some(Err(err)),
+        };
+        if data.len() as u64 != raw_tail_bytes && data.len() as u64 != padded_tail_bytes {
+            return Some(Err(Error::corrupt_file_named(
+                "out-of-line bitpacking",
+                format!(
+                    "payload has {} bytes, expected {raw_tail_bytes} bytes (raw tail) or \
+                     {padded_tail_bytes} bytes (padded tail) for {num_values} values",
+                    data.len()
+                ),
+            )));
+        }
+        if self.compressed_bit_width == 0 {
+            return Some(Ok(0));
+        }
+        let bit_width = self.compressed_bit_width as usize;
+        let words = data.borrow_to_typed_slice::<u16>();
+        let words_per_chunk = (ELEMS_PER_CHUNK as usize * bit_width).div_ceil(16);
+        let num_whole_chunks = num_values_usize / ELEMS_PER_CHUNK as usize;
+        let tail_values = num_values_usize % ELEMS_PER_CHUNK as usize;
+        let expected_full_words = num_whole_chunks * words_per_chunk;
+        let tail_is_raw = tail_values > 0 && words.len() == expected_full_words + tail_values;
+        let chunk_idx = index / ELEMS_PER_CHUNK as usize;
+        let in_chunk = index % ELEMS_PER_CHUNK as usize;
+        if chunk_idx == num_whole_chunks && tail_is_raw {
+            Some(Ok(words[expected_full_words + in_chunk]))
+        } else {
+            let chunk_start = chunk_idx * words_per_chunk;
+            // SAFETY: payload length was validated against out_of_line_payload_byte_lengths,
+            // bit_width <= 16, and in_chunk < ELEMS_PER_CHUNK (1024).
+            Some(Ok(unsafe {
+                u16::unchecked_unpack_single(
+                    bit_width,
+                    &words[chunk_start..chunk_start + words_per_chunk],
+                    in_chunk,
+                )
+            }))
+        }
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "Out-of-line bitpacking")?;
         let word_size = match self.uncompressed_bit_width {

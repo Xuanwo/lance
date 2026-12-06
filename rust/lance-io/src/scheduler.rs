@@ -1919,6 +1919,175 @@ impl FileScheduler {
         }
     }
 
+    /// Attempt to fulfill a sorted byte-range request synchronously without
+    /// entering the async I/O queue or spawning tasks.
+    ///
+    /// Returns `Some(result)` when every coalesced range can be served
+    /// immediately (for example from an in-memory store or a Linux page-cache
+    /// hit via `preadv2(RWF_NOWAIT)`). Returns `None` on any cache miss or
+    /// non-synchronous store so the caller can fall back to [`Self::submit_request`].
+    pub fn try_submit_request_sync(&self, request: &[Range<u64>]) -> Option<Result<Vec<Bytes>>> {
+        if let Err(error) = validate_buffered_ranges(request) {
+            return Some(Err(error));
+        }
+
+        // Fast path for a single unsplit range (the common case for point lookups
+        // and mini-block chunk reads) with zero intermediate Vec allocations.
+        if request.len() == 1 && self.request_planner.is_none() {
+            let range = &request[0];
+            if range.is_empty() {
+                self.root.stats.record_request(request);
+                if let Some(extra_stats) = &self.extra_stats {
+                    extra_stats.record_request_transform(request, request);
+                }
+                return Some(Ok(vec![Bytes::new()]));
+            }
+            let len = range.end - range.start;
+            if len <= self.max_iop_size.min(isize::MAX as u64) {
+                let mut observation = ReadObservation::pending(self.extra_stats.as_ref());
+                if let Some(obs) = &mut observation {
+                    obs.start();
+                }
+                let result = self.reader.try_get_range_sync(range.clone())?;
+                self.root.stats.record_request(request);
+                if let Some(extra_stats) = &self.extra_stats {
+                    extra_stats.record_request_transform(request, request);
+                }
+                IOPS_COUNTER.fetch_add(1, Ordering::Release);
+                return match result
+                    .map_err(Error::from)
+                    .and_then(|bytes| validate_read_length(self.reader.path(), range, bytes))
+                {
+                    Ok(bytes) => {
+                        BYTES_READ_COUNTER.fetch_add(len, Ordering::Release);
+                        Some(Ok(vec![bytes]))
+                    }
+                    Err(err) => Some(Err(err)),
+                };
+            }
+        }
+
+        if let Some((range_index, ranges)) = request
+            .windows(2)
+            .enumerate()
+            .find(|(_, ranges)| ranges[0].start > ranges[1].start)
+        {
+            return Some(Err(Error::invalid_input(format!(
+                "I/O request ranges must be sorted by start offset: range at index {range_index} is {:?}, but range at index {} is {:?}",
+                ranges[0],
+                range_index + 1,
+                ranges[1]
+            ))));
+        }
+
+        let merged_requests = match &self.request_planner {
+            Some(planner) => planned_requests(planner, request, self.block_size),
+            None => coalesce_requests(request, self.block_size),
+        };
+
+        let mut updated_requests = Vec::with_capacity(merged_requests.len());
+        let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        for req in merged_requests {
+            if req.is_empty() {
+                updated_requests.push(req);
+            } else {
+                let len = req.end - req.start;
+                let num_requests = len.div_ceil(max_iop);
+                let bytes_per_request = len / num_requests;
+                let remainder = len % num_requests;
+                let mut start = req.start;
+                for i in 0..num_requests {
+                    let end = start + bytes_per_request + u64::from(i < remainder);
+                    updated_requests.push(start..end);
+                    start = end;
+                }
+            }
+        }
+
+        let mut bytes_vec = Vec::with_capacity(updated_requests.len());
+        let mut total_iops = 0u64;
+        let mut total_bytes = 0u64;
+        for req in &updated_requests {
+            if req.is_empty() {
+                bytes_vec.push(Bytes::new());
+                continue;
+            }
+            let mut observation = ReadObservation::pending(self.extra_stats.as_ref());
+            if let Some(obs) = &mut observation {
+                obs.start();
+            }
+            let res = self.reader.try_get_range_sync(req.clone())?;
+            let bytes = match res
+                .map_err(Error::from)
+                .and_then(|bytes| validate_read_length(self.reader.path(), req, bytes))
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.root.stats.record_request(&updated_requests);
+                    if let Some(extra_stats) = &self.extra_stats {
+                        extra_stats.record_request_transform(request, &updated_requests);
+                    }
+                    IOPS_COUNTER.fetch_add(total_iops + 1, Ordering::Release);
+                    BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+                    return Some(Err(err));
+                }
+            };
+            total_iops += 1;
+            total_bytes += req.end - req.start;
+            bytes_vec.push(bytes);
+        }
+
+        self.root.stats.record_request(&updated_requests);
+        if let Some(extra_stats) = &self.extra_stats {
+            extra_stats.record_request_transform(request, &updated_requests);
+        }
+        if total_iops > 0 {
+            IOPS_COUNTER.fetch_add(total_iops, Ordering::Release);
+            BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+        }
+
+        let mut updated_index = 0;
+        let mut orig_index = 0;
+        let mut final_bytes = Vec::with_capacity(request.len());
+        while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
+            let updated_range = &updated_requests[updated_index];
+            let orig_range = &request[orig_index];
+
+            if orig_range.is_empty() {
+                final_bytes.push(Bytes::new());
+                orig_index += 1;
+            } else if is_overlapping(updated_range, orig_range) {
+                let start = (orig_range.start - updated_range.start) as usize;
+                if orig_range.end <= updated_range.end {
+                    let end = (orig_range.end - updated_range.start) as usize;
+                    final_bytes.push(bytes_vec[updated_index].slice(start..end));
+                } else {
+                    let orig_size = orig_range.end - orig_range.start;
+                    let mut merged_bytes = Vec::with_capacity(orig_size as usize);
+                    merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
+                    let mut copy_offset = merged_bytes.len() as u64;
+                    let mut copy_index = updated_index;
+                    while copy_offset < orig_size {
+                        copy_index += 1;
+                        let next_range = &updated_requests[copy_index];
+                        let bytes_to_take =
+                            (orig_size - copy_offset).min(next_range.end - next_range.start);
+                        merged_bytes.extend_from_slice(
+                            &bytes_vec[copy_index].slice(0..bytes_to_take as usize),
+                        );
+                        copy_offset += bytes_to_take;
+                    }
+                    final_bytes.push(Bytes::from(merged_bytes));
+                }
+                orig_index += 1;
+            } else {
+                updated_index += 1;
+            }
+        }
+
+        Some(Ok(final_bytes))
+    }
+
     /// Submit a single IOP to the reader
     ///
     /// If you have multiple IOPS to perform then [`Self::submit_request`] is going

@@ -12,6 +12,8 @@ use std::fmt::{Display, Formatter};
 use std::ops::Range;
 #[cfg(feature = "test-util")]
 use std::sync::atomic::AtomicU16;
+#[cfg(not(feature = "test-util"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "metrics")]
 use std::time::Instant;
@@ -32,9 +34,113 @@ use crate::object_store::WrappingObjectStore;
 use crate::object_store::metrics::{InFlightGuard, record_outcome};
 use object_store::list::PaginatedListStore;
 
+#[cfg(not(feature = "test-util"))]
+#[derive(Debug, Default)]
+struct AtomicIoCounters {
+    read_iops: AtomicU64,
+    read_bytes: AtomicU64,
+    write_iops: AtomicU64,
+    written_bytes: AtomicU64,
+}
+
+#[cfg(not(feature = "test-util"))]
+impl AtomicIoCounters {
+    fn record_read(&self, num_bytes: u64) {
+        self.read_iops.fetch_add(1, Ordering::Relaxed);
+        self.read_bytes.fetch_add(num_bytes, Ordering::Relaxed);
+    }
+
+    fn record_write(&self, num_bytes: u64) {
+        self.write_iops.fetch_add(1, Ordering::Relaxed);
+        self.written_bytes.fetch_add(num_bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> IoStats {
+        IoStats {
+            read_iops: self.read_iops.load(Ordering::Relaxed),
+            read_bytes: self.read_bytes.load(Ordering::Relaxed),
+            write_iops: self.write_iops.load(Ordering::Relaxed),
+            written_bytes: self.written_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn take_incremental(&self) -> IoStats {
+        IoStats {
+            read_iops: self.read_iops.swap(0, Ordering::AcqRel),
+            read_bytes: self.read_bytes.swap(0, Ordering::AcqRel),
+            write_iops: self.write_iops.swap(0, Ordering::AcqRel),
+            written_bytes: self.written_bytes.swap(0, Ordering::AcqRel),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StatsSink {
+    #[cfg(not(feature = "test-util"))]
+    Atomic(Arc<AtomicIoCounters>),
+    Mutex(Arc<Mutex<IoStats>>),
+}
+
+impl StatsSink {
+    fn record_read(
+        &self,
+        method: &'static str,
+        path: &Path,
+        num_bytes: u64,
+        range: Option<Range<u64>>,
+    ) {
+        match self {
+            #[cfg(not(feature = "test-util"))]
+            Self::Atomic(counters) => {
+                let _ = (method, path, range);
+                counters.record_read(num_bytes);
+            }
+            Self::Mutex(stats) => {
+                let mut stats = stats.lock().unwrap();
+                stats.read_iops += 1;
+                stats.read_bytes += num_bytes;
+                #[cfg(feature = "test-util")]
+                stats.requests.push(IoRequestRecord {
+                    method,
+                    path: path.clone(),
+                    range,
+                });
+                #[cfg(not(feature = "test-util"))]
+                let _ = (method, path, range);
+            }
+        }
+    }
+
+    fn record_write(&self, method: &'static str, path: &Path, num_bytes: u64) {
+        match self {
+            #[cfg(not(feature = "test-util"))]
+            Self::Atomic(counters) => {
+                let _ = (method, path);
+                counters.record_write(num_bytes);
+            }
+            Self::Mutex(stats) => {
+                let mut stats = stats.lock().unwrap();
+                stats.write_iops += 1;
+                stats.written_bytes += num_bytes;
+                #[cfg(feature = "test-util")]
+                stats.requests.push(IoRequestRecord {
+                    method,
+                    path: path.clone(),
+                    range: None,
+                });
+                #[cfg(not(feature = "test-util"))]
+                let _ = (method, path);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct IOTracker {
+    #[cfg(feature = "test-util")]
     stats: Arc<Mutex<IoStats>>,
+    #[cfg(not(feature = "test-util"))]
+    counters: Arc<AtomicIoCounters>,
     /// The `base` label for the object store metrics published by IO that
     /// bypasses the `object_store` layer (see [`Self::begin_io`]). `None` when
     /// the IO cannot be attributed to a store, in which case no metrics are
@@ -49,7 +155,14 @@ impl IOTracker {
     /// This returns the accumulated statistics since the last call and resets
     /// the internal counters to zero.
     pub fn incremental_stats(&self) -> IoStats {
-        std::mem::take(&mut *self.stats.lock().unwrap())
+        #[cfg(feature = "test-util")]
+        {
+            std::mem::take(&mut *self.stats.lock().unwrap())
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            self.counters.take_incremental()
+        }
     }
 
     /// Get a snapshot of current IO statistics without resetting counters.
@@ -57,7 +170,40 @@ impl IOTracker {
     /// This returns a clone of the current statistics without modifying the
     /// internal state. Use this when you need to check stats without resetting.
     pub fn stats(&self) -> IoStats {
-        self.stats.lock().unwrap().clone()
+        #[cfg(feature = "test-util")]
+        {
+            self.stats.lock().unwrap().clone()
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            self.counters.snapshot()
+        }
+    }
+
+    /// Record a read operation for tracking without cloning the path when
+    /// per-request recording is disabled.
+    pub(crate) fn record_read_ref(
+        &self,
+        #[allow(unused_variables)] method: &'static str,
+        #[allow(unused_variables)] path: &Path,
+        num_bytes: u64,
+        #[allow(unused_variables)] range: Option<Range<u64>>,
+    ) {
+        #[cfg(feature = "test-util")]
+        {
+            let mut stats = self.stats.lock().unwrap();
+            stats.read_iops += 1;
+            stats.read_bytes += num_bytes;
+            stats.requests.push(IoRequestRecord {
+                method,
+                path: path.clone(),
+                range,
+            });
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            self.counters.record_read(num_bytes);
+        }
     }
 
     /// Record a read operation for tracking.
@@ -66,20 +212,12 @@ impl IOTracker {
     /// to ensure their IO operations are still tracked.
     pub fn record_read(
         &self,
-        #[allow(unused_variables)] method: &'static str,
-        #[allow(unused_variables)] path: Path,
+        method: &'static str,
+        path: Path,
         num_bytes: u64,
-        #[allow(unused_variables)] range: Option<Range<u64>>,
+        range: Option<Range<u64>>,
     ) {
-        let mut stats = self.stats.lock().unwrap();
-        stats.read_iops += 1;
-        stats.read_bytes += num_bytes;
-        #[cfg(feature = "test-util")]
-        stats.requests.push(IoRequestRecord {
-            method,
-            path,
-            range,
-        });
+        self.record_read_ref(method, &path, num_bytes, range);
     }
 
     /// Record a write operation for tracking.
@@ -92,15 +230,21 @@ impl IOTracker {
         #[allow(unused_variables)] path: Path,
         num_bytes: u64,
     ) {
-        let mut stats = self.stats.lock().unwrap();
-        stats.write_iops += 1;
-        stats.written_bytes += num_bytes;
         #[cfg(feature = "test-util")]
-        stats.requests.push(IoRequestRecord {
-            method,
-            path,
-            range: None,
-        });
+        {
+            let mut stats = self.stats.lock().unwrap();
+            stats.write_iops += 1;
+            stats.written_bytes += num_bytes;
+            stats.requests.push(IoRequestRecord {
+                method,
+                path,
+                range: None,
+            });
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            self.counters.record_write(num_bytes);
+        }
     }
 
     /// Label the metrics published through [`Self::begin_io`] with the prefix of
@@ -188,7 +332,17 @@ impl IoMetricsGuard {
 
 impl WrappingObjectStore for IOTracker {
     fn wrap(&self, _store_prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-        Arc::new(IoTrackingStore::new(target, self.stats.clone()))
+        #[cfg(feature = "test-util")]
+        {
+            Arc::new(IoTrackingStore::new(target, self.stats.clone()))
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            Arc::new(IoTrackingStore {
+                target,
+                stats: StatsSink::Atomic(self.counters.clone()),
+            })
+        }
     }
 
     // A pushed-down listing records itself against the store's tracker, so it is already
@@ -333,7 +487,7 @@ impl Display for IoStats {
 #[derive(Debug)]
 pub struct IoTrackingStore {
     target: Arc<dyn ObjectStore>,
-    stats: Arc<Mutex<IoStats>>,
+    stats: StatsSink,
     #[cfg(feature = "test-util")]
     active_requests: Arc<AtomicU16>,
 }
@@ -348,7 +502,7 @@ impl IoTrackingStore {
     pub fn new(target: Arc<dyn ObjectStore>, stats: Arc<Mutex<IoStats>>) -> Self {
         Self {
             target,
-            stats,
+            stats: StatsSink::Mutex(stats),
             #[cfg(feature = "test-util")]
             active_requests: Arc::new(AtomicU16::new(0)),
         }
@@ -357,40 +511,21 @@ impl IoTrackingStore {
     fn record_read(
         &self,
         method: &'static str,
-        path: Path,
+        path: &Path,
         num_bytes: u64,
         range: Option<Range<u64>>,
     ) {
-        let mut stats = self.stats.lock().unwrap();
-        stats.read_iops += 1;
-        stats.read_bytes += num_bytes;
-        #[cfg(feature = "test-util")]
-        stats.requests.push(IoRequestRecord {
-            method,
-            path,
-            range,
-        });
-        #[cfg(not(feature = "test-util"))]
-        let _ = (method, path, range); // Suppress unused variable warnings
+        self.stats.record_read(method, path, num_bytes, range);
     }
 
-    fn record_write(&self, method: &'static str, path: Path, num_bytes: u64) {
-        let mut stats = self.stats.lock().unwrap();
-        stats.write_iops += 1;
-        stats.written_bytes += num_bytes;
-        #[cfg(feature = "test-util")]
-        stats.requests.push(IoRequestRecord {
-            method,
-            path,
-            range: None,
-        });
-        #[cfg(not(feature = "test-util"))]
-        let _ = (method, path); // Suppress unused variable warnings
+    fn record_write(&self, method: &'static str, path: &Path, num_bytes: u64) {
+        self.stats.record_write(method, path, num_bytes);
     }
 
     #[cfg(feature = "test-util")]
     fn stage_guard(&self) -> StageGuard {
-        StageGuard::new(self.active_requests.clone(), self.stats.clone())
+        let StatsSink::Mutex(stats) = &self.stats;
+        StageGuard::new(self.active_requests.clone(), stats.clone())
     }
 
     #[cfg(not(feature = "test-util"))]
@@ -409,11 +544,7 @@ impl ObjectStore for IoTrackingStore {
         opts: PutOptions,
     ) -> OSResult<PutResult> {
         let _guard = self.stage_guard();
-        self.record_write(
-            "put_opts",
-            location.to_owned(),
-            bytes.content_length() as u64,
-        );
+        self.record_write("put_opts", location, bytes.content_length() as u64);
         self.target.put_opts(location, bytes, opts).await
     }
 
@@ -446,7 +577,7 @@ impl ObjectStore for IoTrackingStore {
             };
             self.record_read(
                 if is_head { "head" } else { "get_opts" },
-                location.to_owned(),
+                location,
                 num_bytes,
                 (!is_head).then(|| result.range.clone()),
             );
@@ -460,7 +591,7 @@ impl ObjectStore for IoTrackingStore {
         if let Ok(result) = &result {
             self.record_read(
                 "get_ranges",
-                location.to_owned(),
+                location,
                 result.iter().map(|b| b.len() as u64).sum(),
                 None,
             );
@@ -472,17 +603,10 @@ impl ObjectStore for IoTrackingStore {
         &self,
         locations: BoxStream<'static, OSResult<Path>>,
     ) -> BoxStream<'static, OSResult<Path>> {
-        let stats = Arc::clone(&self.stats);
+        let stats = self.stats.clone();
         let tracked = locations
             .map_ok(move |path| {
-                let mut stats = stats.lock().unwrap();
-                stats.write_iops += 1;
-                #[cfg(feature = "test-util")]
-                stats.requests.push(IoRequestRecord {
-                    method: "delete",
-                    path: path.clone(),
-                    range: None,
-                });
+                stats.record_write("delete", &path, 0);
                 path
             })
             .boxed();
@@ -491,7 +615,8 @@ impl ObjectStore for IoTrackingStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
         let _guard = self.stage_guard();
-        self.record_read("list", prefix.cloned().unwrap_or_default(), 0, None);
+        let default_path = Path::default();
+        self.record_read("list", prefix.unwrap_or(&default_path), 0, None);
         self.target.list(prefix)
     }
 
@@ -501,20 +626,17 @@ impl ObjectStore for IoTrackingStore {
         offset: &Path,
     ) -> BoxStream<'static, OSResult<ObjectMeta>> {
         let _guard = self.stage_guard();
-        self.record_read(
-            "list_with_offset",
-            prefix.cloned().unwrap_or_default(),
-            0,
-            None,
-        );
+        let default_path = Path::default();
+        self.record_read("list_with_offset", prefix.unwrap_or(&default_path), 0, None);
         self.target.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         let _guard = self.stage_guard();
+        let default_path = Path::default();
         self.record_read(
             "list_with_delimiter",
-            prefix.cloned().unwrap_or_default(),
+            prefix.unwrap_or(&default_path),
             0,
             None,
         );
@@ -523,13 +645,13 @@ impl ObjectStore for IoTrackingStore {
 
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         let _guard = self.stage_guard();
-        self.record_write("copy", from.to_owned(), 0);
+        self.record_write("copy", from, 0);
         self.target.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
         let _guard = self.stage_guard();
-        self.record_write("rename", from.to_owned(), 0);
+        self.record_write("rename", from, 0);
         self.target.rename_opts(from, to, opts).await
     }
 }
@@ -539,7 +661,7 @@ struct IoTrackingMultipartUpload {
     target: Box<dyn MultipartUpload>,
     #[cfg(feature = "test-util")]
     path: Path,
-    stats: Arc<Mutex<IoStats>>,
+    stats: StatsSink,
     #[cfg(feature = "test-util")]
     _guard: StageGuard,
 }
@@ -555,17 +677,15 @@ impl MultipartUpload for IoTrackingMultipartUpload {
     }
 
     fn put_part(&mut self, payload: PutPayload) -> UploadPart {
-        {
-            let mut stats = self.stats.lock().unwrap();
-            stats.write_iops += 1;
-            stats.written_bytes += payload.content_length() as u64;
-            #[cfg(feature = "test-util")]
-            stats.requests.push(IoRequestRecord {
-                method: "put_part",
-                path: self.path.to_owned(),
-                range: None,
-            });
-        }
+        #[cfg(feature = "test-util")]
+        self.stats
+            .record_write("put_part", &self.path, payload.content_length() as u64);
+        #[cfg(not(feature = "test-util"))]
+        self.stats.record_write(
+            "put_part",
+            &Path::default(),
+            payload.content_length() as u64,
+        );
         self.target.put_part(payload)
     }
 }

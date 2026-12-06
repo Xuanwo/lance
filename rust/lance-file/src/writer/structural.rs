@@ -4,7 +4,7 @@
 use core::panic;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
@@ -173,6 +173,7 @@ fn initial_column_metadata() -> pbfile::ColumnMetadata {
 /// the order in which its operations are invoked.
 pub struct StructuralFileSink {
     writer: Box<dyn ObjectWriter>,
+    position: u64,
     column_metadata: Vec<pbfile::ColumnMetadata>,
     num_columns: u32,
     global_buffers: Vec<(u64, u64)>,
@@ -184,6 +185,7 @@ impl StructuralFileSink {
     pub fn new(writer: Box<dyn ObjectWriter>) -> Self {
         Self {
             writer,
+            position: 0,
             column_metadata: Vec::new(),
             num_columns: 0,
             global_buffers: Vec::new(),
@@ -217,20 +219,46 @@ impl StructuralFileSink {
     async fn write_aligned_buffer_to(
         writer: &mut (impl AsyncWrite + Unpin),
         buffer: &[u8],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         writer.write_all(buffer).await?;
         let padding = pad_bytes::<PAGE_BUFFER_ALIGNMENT>(buffer.len());
-        writer.write_all(&PAD_BUFFER[..padding]).await?;
-        Ok(())
+        if padding > 0 {
+            writer.write_all(&PAD_BUFFER[..padding]).await?;
+        }
+        Ok((buffer.len() + padding) as u64)
     }
 
     pub async fn write_aligned_buffer(&mut self, buffer: &[u8]) -> Result<()> {
-        Self::write_aligned_buffer_to(&mut self.writer, buffer).await
+        let written = Self::write_aligned_buffer_to(&mut self.writer, buffer).await?;
+        self.position += written;
+        Ok(())
     }
 
     pub async fn write_raw(&mut self, buffer: &[u8]) -> Result<()> {
         self.writer.write_all(buffer).await?;
+        self.position += buffer.len() as u64;
         Ok(())
+    }
+
+    pub async fn write_footer(
+        &mut self,
+        column_metadata_start: u64,
+        column_metadata_offsets_start: u64,
+        global_buffer_offsets_start: u64,
+        num_global_buffers: u32,
+        major_version: u16,
+        minor_version: u16,
+    ) -> Result<()> {
+        let mut footer = [0u8; 40];
+        footer[0..8].copy_from_slice(&column_metadata_start.to_le_bytes());
+        footer[8..16].copy_from_slice(&column_metadata_offsets_start.to_le_bytes());
+        footer[16..24].copy_from_slice(&global_buffer_offsets_start.to_le_bytes());
+        footer[24..28].copy_from_slice(&num_global_buffers.to_le_bytes());
+        footer[28..32].copy_from_slice(&self.num_columns.to_le_bytes());
+        footer[32..34].copy_from_slice(&major_version.to_le_bytes());
+        footer[34..36].copy_from_slice(&minor_version.to_le_bytes());
+        footer[36..40].copy_from_slice(crate::format::MAGIC);
+        self.write_raw(&footer).await
     }
 
     pub async fn write_page(&mut self, encoded_page: EncodedPage) -> Result<()> {
@@ -270,7 +298,7 @@ impl StructuralFileSink {
             {
                 buffer_offsets.push(DEFERRED_BUFFER_OFFSET);
             } else {
-                buffer_offsets.push(self.tell().await?);
+                buffer_offsets.push(self.position);
                 self.write_aligned_buffer(&buffer).await?;
             }
         }
@@ -328,9 +356,11 @@ impl StructuralFileSink {
             return Err(error);
         }
         // Reaps any upload that has already failed so the error is attributed to
-        // this batch. This does not wait for in-flight uploads; see
-        // `ObjectWriter::poll_flush`.
-        self.writer.flush().await?;
+        // this batch. Local buffered writers skip per-batch flushes to avoid
+        // issuing a blocking write(2) syscall on every small batch.
+        if self.writer.needs_batch_flush() {
+            self.writer.flush().await?;
+        }
         Ok(())
     }
 
@@ -352,7 +382,7 @@ impl StructuralFileSink {
     }
 
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
-        let position = self.tell().await?;
+        let position = self.position;
         let len = buffer.len() as u64;
         self.write_aligned_buffer(&buffer).await?;
         self.global_buffers.push((position, len));
@@ -367,7 +397,7 @@ impl StructuralFileSink {
 
     pub(crate) async fn flush_page_buffer_tail(&mut self) -> Result<()> {
         if let Some(tail) = &mut self.page_buffer_tail {
-            tail.flush(&mut self.writer).await?;
+            tail.flush(&mut self.writer, &mut self.position).await?;
         }
         Ok(())
     }
@@ -378,26 +408,16 @@ impl StructuralFileSink {
     ) -> Result<Vec<(u64, u64)>> {
         let descriptor_bytes = descriptor.encode_to_vec();
         let descriptor_len = descriptor_bytes.len() as u64;
-        let descriptor_position = self.tell().await?;
-        self.writer.write_all(&descriptor_bytes).await?;
+        let descriptor_position = self.position;
+        self.write_raw(&descriptor_bytes).await?;
         let mut offsets = Vec::with_capacity(1 + self.global_buffers.len());
         offsets.push((descriptor_position, descriptor_len));
         offsets.append(&mut self.global_buffers);
         Ok(offsets)
     }
 
-    async fn write_column_metadata(
-        &mut self,
-        metadata: pbfile::ColumnMetadata,
-    ) -> Result<(u64, u64)> {
-        let metadata_bytes = metadata.encode_to_vec();
-        let position = self.tell().await?;
-        let len = metadata_bytes.len() as u64;
-        self.writer.write_all(&metadata_bytes).await?;
-        Ok((position, len))
-    }
-
     pub async fn write_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        const METADATA_FLUSH_THRESHOLD: usize = 256 * 1024;
         let metadatas = std::mem::take(&mut self.column_metadata);
         let spill_state = self.page_spill.take();
         let (spill_chunks, spill_reader) =
@@ -411,6 +431,7 @@ impl StructuralFileSink {
             };
 
         let mut metadata_positions = Vec::with_capacity(metadatas.len());
+        let mut staged = Vec::with_capacity(METADATA_FLUSH_THRESHOLD.min(metadatas.len() * 256));
         for (column_index, mut metadata) in metadatas.into_iter().enumerate() {
             if let Some(reader) = &spill_reader {
                 let mut pages = Vec::new();
@@ -426,38 +447,54 @@ impl StructuralFileSink {
             if let Some(tail) = &self.page_buffer_tail {
                 tail.relocate(column_index as u32, &mut metadata.pages)?;
             }
-            metadata_positions.push(self.write_column_metadata(metadata).await?);
+            let position = self.position + staged.len() as u64;
+            let before = staged.len();
+            metadata.encode(&mut staged).map_err(|error| {
+                Error::internal(format!("failed to encode column metadata: {error}"))
+            })?;
+            let len = (staged.len() - before) as u64;
+            metadata_positions.push((position, len));
+            if staged.len() >= METADATA_FLUSH_THRESHOLD {
+                self.write_raw(&staged).await?;
+                staged.clear();
+            }
+        }
+        if !staged.is_empty() {
+            self.write_raw(&staged).await?;
         }
         self.page_buffer_tail = None;
         Ok(metadata_positions)
     }
 
     pub async fn write_offset_table(&mut self, offsets: &[(u64, u64)]) -> Result<u64> {
-        let start = self.tell().await?;
-        for (position, len) in offsets {
-            self.writer.write_u64_le(*position).await?;
-            self.writer.write_u64_le(*len).await?;
+        let start = self.position;
+        if offsets.is_empty() {
+            return Ok(start);
         }
+        let mut packed = Vec::with_capacity(offsets.len() * 16);
+        for &(position, len) in offsets {
+            packed.extend_from_slice(&position.to_le_bytes());
+            packed.extend_from_slice(&len.to_le_bytes());
+        }
+        self.write_raw(&packed).await?;
         Ok(start)
     }
 
     pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
         const ZERO_PADDING: [u8; PAGE_BUFFER_ALIGNMENT] = [0; PAGE_BUFFER_ALIGNMENT];
-        let position = self.tell().await?;
+        let position = self.position;
         let padding = (PAGE_BUFFER_ALIGNMENT - position as usize % PAGE_BUFFER_ALIGNMENT)
             % PAGE_BUFFER_ALIGNMENT;
-        self.writer.write_all(&ZERO_PADDING[..padding]).await?;
-        let start = position + padding as u64;
-        self.writer.write_all(bytes).await?;
+        if padding > 0 {
+            self.write_raw(&ZERO_PADDING[..padding]).await?;
+        }
+        let start = self.position;
+        self.write_raw(bytes).await?;
         Ok((start, bytes.len() as u64))
     }
 
-    pub fn output_mut(&mut self) -> &mut dyn ObjectWriter {
-        self.writer.as_mut()
-    }
-
     pub async fn tell(&mut self) -> Result<u64> {
-        Ok(self.writer.tell().await? as u64)
+        Ok(self.position)
     }
 
     pub fn num_columns(&self) -> u32 {
@@ -470,6 +507,27 @@ impl StructuralFileSink {
     }
 }
 
+fn field_has_non_nullable(field: &Field) -> bool {
+    !field.nullable || field.children.iter().any(field_has_non_nullable)
+}
+
+fn default_max_page_bytes() -> u64 {
+    static MAX_PAGE: OnceLock<u64> = OnceLock::new();
+    *MAX_PAGE.get_or_init(|| {
+        std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
+            .map(|value| {
+                value.parse::<u64>().unwrap_or_else(|error| {
+                    warn!(
+                        "Failed to parse {}: {}, using default",
+                        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, error
+                    );
+                    MAX_PAGE_BYTES as u64
+                })
+            })
+            .unwrap_or(MAX_PAGE_BYTES as u64)
+    })
+}
+
 /// Runs field encoders and row accounting without selecting a file grammar.
 ///
 /// The exact version writer constructs a [`BatchEncoder`] and supplies it when
@@ -478,6 +536,7 @@ pub struct EncodingPipeline {
     schema: Option<Schema>,
     expected_types: Option<ExpectedTypes>,
     field_encoders: Vec<Box<dyn FieldEncoder>>,
+    field_has_non_nullable: Vec<bool>,
     field_id_to_column_indices: Vec<(u32, u32)>,
     rows_written: u64,
     field_rows_written: Vec<u64>,
@@ -493,6 +552,7 @@ impl EncodingPipeline {
             schema: None,
             expected_types: None,
             field_encoders: Vec::new(),
+            field_has_non_nullable: Vec::new(),
             field_id_to_column_indices: Vec::new(),
             rows_written: 0,
             field_rows_written: Vec::new(),
@@ -518,19 +578,10 @@ impl EncodingPipeline {
         } else {
             8 * 1024 * 1024
         };
-        let max_page_bytes = self.options.max_page_bytes.unwrap_or_else(|| {
-            std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
-                .map(|value| {
-                    value.parse::<u64>().unwrap_or_else(|error| {
-                        warn!(
-                            "Failed to parse {}: {}, using default",
-                            ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, error
-                        );
-                        MAX_PAGE_BYTES as u64
-                    })
-                })
-                .unwrap_or(MAX_PAGE_BYTES as u64)
-        });
+        let max_page_bytes = self
+            .options
+            .max_page_bytes
+            .unwrap_or_else(default_max_page_bytes);
 
         EncodingOptions {
             cache_bytes_per_column,
@@ -549,6 +600,7 @@ impl EncodingPipeline {
         sink.initialize_columns(encoder.num_columns());
         self.field_rows_written = vec![0; encoder.field_encoders.len()];
         self.field_encoders = encoder.field_encoders;
+        self.field_has_non_nullable = schema.fields.iter().map(field_has_non_nullable).collect();
         self.field_id_to_column_indices = encoder.field_id_to_column_index;
         self.schema_metadata
             .extend(std::mem::take(&mut schema.metadata));
@@ -651,32 +703,30 @@ impl EncodingPipeline {
         Ok(())
     }
 
-    /// Select, by name, the array that will be encoded for each schema field.
-    ///
-    /// A batch may order its columns differently from the schema or carry extra
-    /// ones, so each field's array is pulled by name rather than by position. A
-    /// column the schema names but the batch lacks is an error. Selecting once
-    /// here lets the nullability check and the encoder share the result, so each
-    /// field is resolved by name a single time per batch rather than once for the
-    /// check and again for the encoder, as the v2.0 writer already does.
-    fn field_arrays(&self, batch: &RecordBatch) -> Result<Vec<(usize, ArrayRef)>> {
-        self.schema
-            .as_ref()
-            .unwrap()
+    /// Resolve each schema field's array from `batch` using the column indices
+    /// cached by [`ExpectedTypes::check_and_resolve_batch`], avoiding O(C^2)
+    /// linear name scans on wide batches.
+    fn field_arrays_from_indices(
+        schema: &Schema,
+        batch: &RecordBatch,
+        resolved_indices: &[Option<usize>],
+    ) -> Result<Vec<(usize, ArrayRef)>> {
+        schema
             .fields
             .iter()
+            .zip(resolved_indices)
             .enumerate()
-            .map(|(field_index, field)| {
-                let array = batch.column_by_name(&field.name).ok_or_else(|| {
-                    Error::invalid_input_source(
+            .map(|(field_index, (field, batch_col_idx))| {
+                let Some(batch_col_idx) = *batch_col_idx else {
+                    return Err(Error::invalid_input_source(
                         format!(
                             "Cannot write batch.  The batch was missing the column `{}`",
                             field.name
                         )
                         .into(),
-                    )
-                })?;
-                Ok((field_index, array.clone()))
+                    ));
+                };
+                Ok((field_index, batch.column(batch_col_idx).clone()))
             })
             .collect()
     }
@@ -687,7 +737,9 @@ impl EncodingPipeline {
     fn verify_nullability(&self, field_arrays: &[(usize, ArrayRef)]) -> Result<()> {
         let fields = &self.schema.as_ref().unwrap().fields;
         for (field_index, array) in field_arrays {
-            Self::verify_field_nullability(array.as_ref(), &fields[*field_index])?;
+            if self.field_has_non_nullable[*field_index] {
+                Self::verify_field_nullability(array.as_ref(), &fields[*field_index])?;
+            }
         }
         Ok(())
     }
@@ -764,9 +816,10 @@ impl EncodingPipeline {
             .schema
             .as_ref()
             .expect("the pipeline is initialized before writing");
-        self.expected_types
+        let resolved_indices = self
+            .expected_types
             .get_or_insert_with(|| ExpectedTypes::new(schema))
-            .check_batch(batch)?;
+            .check_and_resolve_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
             return Ok(None);
@@ -777,10 +830,11 @@ impl EncodingPipeline {
             ));
         }
 
-        // Resolve each field's array by name once, then both check nullability
-        // and encode from the same arrays: a batch may reorder or duplicate
-        // columns, so the check must see exactly what the encoder writes.
-        let field_arrays = self.field_arrays(batch)?;
+        // Resolve each field's array using the indices cached for this batch
+        // schema, then both check nullability and encode from the same arrays:
+        // a batch may reorder or duplicate columns, so the check must see
+        // exactly what the encoder writes.
+        let field_arrays = Self::field_arrays_from_indices(schema, batch, resolved_indices)?;
         self.verify_nullability(&field_arrays)?;
 
         let mut external_buffers =
@@ -1105,14 +1159,16 @@ mod tests {
 
         assert!(tail.defer(0, &[2; 65]));
         assert_eq!(tail.pending_bytes(1), 63 + 128);
-        tail.flush(&mut writer).await.unwrap();
-        let position = writer.tell().await.unwrap() as u64;
+        let mut position = writer.tell().await.unwrap() as u64;
+        tail.flush(&mut writer, &mut position).await.unwrap();
         assert_eq!(position, 192);
+        assert_eq!(writer.tell().await.unwrap() as u64, 192);
         assert_eq!(tail.pending_bytes(position), 0);
 
         writer.write_all(&[3]).await.unwrap();
+        position += 1;
         assert_eq!(tail.pending_bytes(193), 0);
-        tail.flush(&mut writer).await.unwrap();
+        tail.flush(&mut writer, &mut position).await.unwrap();
         assert_eq!(writer.tell().await.unwrap(), 193);
     }
 

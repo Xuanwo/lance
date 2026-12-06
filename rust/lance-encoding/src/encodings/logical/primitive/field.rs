@@ -128,10 +128,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
 }
 
 #[derive(Debug)]
-struct PageInfoAndScheduler {
-    page_index: usize,
-    row_range: Range<u64>,
-    scheduler: Box<dyn StructuralPageScheduler>,
+pub(super) struct PageInfoAndScheduler {
+    pub(super) page_index: usize,
+    pub(super) row_range: Range<u64>,
+    pub(super) scheduler: Box<dyn StructuralPageScheduler>,
 }
 
 /// Everything needed to build a page scheduler from its `PageInfo` on demand.
@@ -251,7 +251,7 @@ impl StructuralPrimitiveFieldScheduler {
     }
 
     /// Exclusive end row of every page of `column_info`, in page order.
-    fn page_row_ends(column_info: &ColumnInfo) -> Result<Vec<u64>> {
+    pub(super) fn page_row_ends(column_info: &ColumnInfo) -> Result<Vec<u64>> {
         let mut page_row_ends = Vec::with_capacity(column_info.page_infos.len());
         let mut row_start = 0_u64;
         for (page_index, page_info) in column_info.page_infos.iter().enumerate() {
@@ -513,7 +513,7 @@ impl StructuralPrimitiveFieldScheduler {
         })
     }
 
-    fn page_info_to_scheduler(
+    pub(super) fn page_info_to_scheduler(
         page_info: &PageInfo,
         page_index: usize,
         row_range: Range<u64>,
@@ -684,7 +684,7 @@ struct PageCacheMiss {
     initialization: PageInitialization,
 }
 
-async fn read_page_initialization_buffers(
+pub(super) async fn read_page_initialization_buffers(
     io: &Arc<dyn EncodingsIo>,
     all_ranges: Vec<Range<u64>>,
 ) -> Result<Vec<Bytes>> {
@@ -701,6 +701,8 @@ async fn read_page_initialization_buffers(
     let expected_buffer_count = sorted_requests.len();
     let sorted_buffers = if sorted_requests.is_empty() {
         Vec::new()
+    } else if let Some(sync_res) = io.try_submit_request_sync(&sorted_requests, 0) {
+        sync_res?
     } else {
         io.submit_request(sorted_requests, 0).await?
     };
@@ -726,7 +728,7 @@ async fn read_page_initialization_buffers(
         .collect()
 }
 
-async fn cache_initialized_page(
+pub(super) async fn cache_initialized_page(
     cache: Arc<LanceCache>,
     cache_key: PageDataCacheKey,
     data: Arc<dyn CachedPageData>,
@@ -939,6 +941,18 @@ pub struct StructuralCompositeDecodeArrayTask {
 }
 
 impl StructuralCompositeDecodeArrayTask {
+    pub(super) fn new(
+        tasks: Vec<Box<dyn DecodePageTask>>,
+        should_validate: bool,
+        data_type: DataType,
+    ) -> Self {
+        Self {
+            tasks,
+            should_validate,
+            data_type,
+        }
+    }
+
     fn variable_offset_width(&self) -> Option<u8> {
         if self.tasks.len() <= 1 {
             return None;
@@ -1129,7 +1143,7 @@ impl StructuralCompositeDecodeArrayTask {
         })
     }
 
-    fn restore_validity(
+    pub(super) fn restore_validity(
         array: Arc<dyn Array>,
         unraveler: &mut CompositeRepDefUnraveler,
     ) -> Result<Arc<dyn Array>> {
@@ -1214,6 +1228,23 @@ impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
             && let Some((plan, page_plans)) = self.prepare_dictionary_pages(bits_per_offset)?
         {
             return self.decode_variable(plan, page_plans);
+        }
+        if self.tasks.len() == 1 {
+            let task = self.tasks.pop().unwrap();
+            let decoded = task.decode()?;
+            let data_size = decoded.data.data_size();
+            let array = make_array(
+                decoded
+                    .data
+                    .into_arrow(self.data_type, self.should_validate)?,
+            );
+            let mut repdef = CompositeRepDefUnraveler::new(vec![decoded.repdef]);
+            let array = Self::restore_validity(array, &mut repdef)?;
+            return Ok(DecodedArray {
+                array,
+                repdef,
+                data_size,
+            });
         }
         let mut arrays = Vec::with_capacity(self.tasks.len());
         let mut unravelers = Vec::with_capacity(self.tasks.len());

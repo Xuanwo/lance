@@ -63,6 +63,20 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>>;
 
+    /// Attempt to fulfill an I/O request synchronously without entering the
+    /// async scheduler or spawning tasks.
+    ///
+    /// Returns `Some(result)` when every range can be served immediately (for
+    /// example from an in-memory store or a Linux page-cache hit), and `None`
+    /// when the caller should fall back to [`Self::submit_request`].
+    fn try_submit_request_sync(
+        &self,
+        _ranges: &[Range<u64>],
+        _priority: u64,
+    ) -> Option<Result<Vec<Bytes>>> {
+        None
+    }
+
     /// Submit an I/O request with a single range
     ///
     /// This is just a utitliy function that wraps [`EncodingsIo::submit_request`] for the common

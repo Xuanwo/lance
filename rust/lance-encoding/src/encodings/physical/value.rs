@@ -709,6 +709,38 @@ impl ValueDecompressor {
 }
 
 impl BlockDecompressor for ValueDecompressor {
+    fn decompress_single_u16(
+        &self,
+        data: &LanceBuffer,
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if !self.shape.layers.is_empty() || self.bits_per_value != 16 {
+            return None;
+        }
+        if (index as u64) >= num_values {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        let byte_start = index * 2;
+        let bytes = data.as_ref();
+        if byte_start + 2 > bytes.len() {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!(
+                    "flat u16 block has {} bytes, cannot read index {index}",
+                    bytes.len()
+                ),
+            )));
+        }
+        Some(Ok(u16::from_le_bytes([
+            bytes[byte_start],
+            bytes[byte_start + 1],
+        ])))
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "Flat block")?;
         if !self.shape.layers.is_empty() {

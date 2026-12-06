@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use arrow_schema::DataType;
 use async_trait::async_trait;
-use bytes::Bytes;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
@@ -16,7 +15,7 @@ use lance_encoding::{
     decoder::{ColumnInfo, PageEncoding, PageInfo},
     format::{pb, pb21},
 };
-use prost::{Message, Name};
+use prost::Name;
 
 use crate::{
     format::pbfile,
@@ -27,19 +26,75 @@ use crate::{
     writer::PAGE_BUFFER_ALIGNMENT,
 };
 
+/// Zero-copy decode of a `google.protobuf.Any` wire envelope into `(type_url, value)`.
+///
+/// Avoids cloning `encoding.encoding: Vec<u8>`, allocating `type_url: String`, and
+/// allocating `value: Vec<u8>` on every page and column during file open.
+fn decode_any_envelope<'a>(
+    mut buf: &'a [u8],
+) -> std::result::Result<(&'a str, &'a [u8]), Cow<'static, str>> {
+    use prost::encoding::{WireType, decode_key, decode_varint, skip_field};
+
+    let mut type_url: &'a str = "";
+    let mut value: &'a [u8] = &[];
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).map_err(|e| Cow::Owned(e.to_string()))?;
+        match (tag, wire_type) {
+            (1, WireType::LengthDelimited) => {
+                let len = decode_varint(&mut buf).map_err(|e| Cow::Owned(e.to_string()))? as usize;
+                if len > buf.len() {
+                    return Err(Cow::Borrowed("buffer underflow in Any.type_url"));
+                }
+                let (slice, rest) = buf.split_at(len);
+                type_url = std::str::from_utf8(slice)
+                    .map_err(|_| Cow::Borrowed("invalid UTF-8 in Any.type_url"))?;
+                buf = rest;
+            }
+            (2, WireType::LengthDelimited) => {
+                let len = decode_varint(&mut buf).map_err(|e| Cow::Owned(e.to_string()))? as usize;
+                if len > buf.len() {
+                    return Err(Cow::Borrowed("buffer underflow in Any.value"));
+                }
+                let (slice, rest) = buf.split_at(len);
+                value = slice;
+                buf = rest;
+            }
+            (tag, wire_type) => {
+                skip_field(
+                    wire_type,
+                    tag,
+                    &mut buf,
+                    prost::encoding::DecodeContext::default(),
+                )
+                .map_err(|e| Cow::Owned(e.to_string()))?;
+            }
+        }
+    }
+    Ok((type_url, value))
+}
+
 pub fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) -> Result<M> {
     match &encoding.location {
         Some(pbfile::encoding::Location::Indirect(_)) => Err(Error::invalid_input_source(
             "Indirect file encodings are not supported".into(),
         )),
         Some(pbfile::encoding::Location::Direct(encoding)) => {
-            let envelope = prost_types::Any::decode(Bytes::from(encoding.encoding.clone()))
-                .map_err(|error| {
-                    Error::invalid_input_source(
-                        format!("Invalid direct {} encoding envelope: {error}", M::NAME).into(),
+            let (type_url, value) = decode_any_envelope(&encoding.encoding).map_err(|error| {
+                Error::invalid_input_source(
+                    format!("Invalid direct {} encoding envelope: {error}", M::NAME).into(),
+                )
+            })?;
+            let expected_type_url = M::type_url();
+            if type_url != expected_type_url {
+                return Err(Error::invalid_input_source(
+                    format!(
+                        "Invalid direct {} encoding: expected type URL `{expected_type_url}`, got `{type_url}`",
+                        M::NAME
                     )
-                })?;
-            envelope.to_msg::<M>().map_err(|error| {
+                    .into(),
+                ));
+            }
+            M::decode(value).map_err(|error| {
                 Error::invalid_input_source(
                     format!("Invalid direct {} encoding: {error}", M::NAME).into(),
                 )
@@ -492,9 +547,26 @@ impl ReadProjection for StructuralReadProjection {
         let prepared = match metadata_provider {
             FileMetadataProvider::Full(metadata) => {
                 FileReader::validate_projection(projection, metadata)?;
-                PreparedProjection {
-                    column_infos: metadata.column_infos.clone(),
-                    decoder_projection: projection.clone(),
+                if projection.column_indices.len() < metadata.column_infos.len()
+                    && FileMetadataProvider::projection_matches_indexed_metadata(projection)
+                {
+                    let column_infos = projection
+                        .column_indices
+                        .iter()
+                        .map(|&idx| metadata.column_infos[idx as usize].clone())
+                        .collect();
+                    PreparedProjection {
+                        column_infos,
+                        decoder_projection: ReaderProjection {
+                            schema: projection.schema.clone(),
+                            column_indices: (0..projection.column_indices.len() as u32).collect(),
+                        },
+                    }
+                } else {
+                    PreparedProjection {
+                        column_infos: metadata.column_infos.clone(),
+                        decoder_projection: projection.clone(),
+                    }
                 }
             }
             FileMetadataProvider::Indexed(metadata_index) => {

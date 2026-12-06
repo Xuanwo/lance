@@ -61,21 +61,32 @@ async fn concat_chunks(chunks: Vec<Bytes>) -> lance_core::Result<Bytes> {
 #[derive(Debug)]
 pub struct LanceEncodingsIo {
     scheduler: FileScheduler,
-    /// Size of chunks when reading large pages
-    read_chunk_size: u64,
+    /// Optional explicit chunk-size override for splitting large ranges.
+    /// When `None`, defaults to `DEFAULT_READ_CHUNK_SIZE.max(scheduler.max_iop_size())`
+    /// so buffered stores do not split ranges that `FileScheduler` immediately
+    /// re-coalesces and `concat_chunks` then copies.
+    read_chunk_size: Option<u64>,
 }
 
 impl LanceEncodingsIo {
     pub fn new(scheduler: FileScheduler) -> Self {
         Self {
             scheduler,
-            read_chunk_size: DEFAULT_READ_CHUNK_SIZE,
+            read_chunk_size: None,
         }
     }
 
     pub fn with_read_chunk_size(mut self, read_chunk_size: u64) -> Self {
-        self.read_chunk_size = read_chunk_size;
+        self.read_chunk_size = Some(read_chunk_size);
         self
+    }
+
+    fn effective_read_chunk_size(&self) -> u64 {
+        match self.read_chunk_size {
+            Some(size) if self.scheduler.is_direct_io() => size.max(self.scheduler.max_iop_size()),
+            Some(size) => size,
+            None => DEFAULT_READ_CHUNK_SIZE.max(self.scheduler.max_iop_size()),
+        }
     }
 }
 
@@ -115,6 +126,27 @@ impl EncodingsIo for LanceEncodingsIo {
         }))
     }
 
+    fn try_submit_request_sync(
+        &self,
+        ranges: &[std::ops::Range<u64>],
+        _priority: u64,
+    ) -> Option<lance_core::Result<Vec<bytes::Bytes>>> {
+        if let Some(invalid) = ranges.iter().find(|range| range.start > range.end) {
+            return Some(Err(lance_core::Error::invalid_input(format!(
+                "Invalid read range {}..{}: start is after end",
+                invalid.start, invalid.end
+            ))));
+        }
+        let read_chunk_size = self.effective_read_chunk_size();
+        if ranges
+            .iter()
+            .any(|range| range.end - range.start > read_chunk_size)
+        {
+            return None;
+        }
+        self.scheduler.try_submit_request_sync(ranges)
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<std::ops::Range<u64>>,
@@ -135,14 +167,7 @@ impl EncodingsIo for LanceEncodingsIo {
         // reassemble our results, inserting empties and merging parts
         let mut needs_reassembly = false;
 
-        // A direct-I/O read is returned as one zero-copy buffer, so splitting it
-        // below the store's IOP size gains nothing and costs a copy to reassemble
-        // the chunks below.
-        let read_chunk_size = if self.scheduler.is_direct_io() {
-            self.read_chunk_size.max(self.scheduler.max_iop_size())
-        } else {
-            self.read_chunk_size
-        };
+        let read_chunk_size = self.effective_read_chunk_size();
 
         // Split large ranges into smaller chunks
         //

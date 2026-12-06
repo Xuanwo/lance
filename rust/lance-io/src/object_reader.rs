@@ -89,6 +89,7 @@ pub struct CloudObjectReader {
     io_parallelism: usize,
     download_retry_count: usize,
     observe_transport: bool,
+    is_in_memory: bool,
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -131,6 +132,7 @@ impl CloudObjectReader {
             io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
             download_retry_count,
             observe_transport: true,
+            is_in_memory: false,
         })
     }
 
@@ -147,6 +149,11 @@ impl CloudObjectReader {
 
     pub(crate) fn with_transport_stats(mut self, observe_transport: bool) -> Self {
         self.observe_transport = observe_transport;
+        self
+    }
+
+    pub(crate) fn with_in_memory(mut self, is_in_memory: bool) -> Self {
+        self.is_in_memory = is_in_memory;
         self
     }
 
@@ -404,6 +411,18 @@ impl Reader for CloudObjectReader {
                 .await
                 .cloned()
         })
+    }
+
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<OSResult<Bytes>> {
+        if !self.is_in_memory {
+            return None;
+        }
+        if let Err(error) = buffer_length(&range) {
+            return Some(Err(error));
+        }
+        self.object_store
+            .get_range(&self.path, range)
+            .now_or_never()
     }
 
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, OSResult<Bytes>> {

@@ -344,6 +344,18 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
     }
 }
 
+fn expected_chunked_num_buffers(compression: &metadata::CompressiveEncoding) -> Option<u64> {
+    use metadata::compressive_encoding::Compression;
+    match compression.compression.as_ref()? {
+        Compression::Flat(flat) if flat.bits_per_value > 0 && flat.data.is_none() => Some(1),
+        Compression::InlineBitpacking(_)
+        | Compression::IntegerBitpacking(_)
+        | Compression::ByteStreamSplit(_) => Some(1),
+        Compression::Rle(_) => Some(2),
+        _ => None,
+    }
+}
+
 /// Validate the planar envelope before entering shared value engines. These
 /// checks belong to 2.3 and do not change the stable readers' accepted grammar.
 pub(super) fn validate_page(
@@ -379,13 +391,16 @@ pub(super) fn validate_page(
             validate_fixed_size_list_type(compression, &data_type)?;
             #[cfg(feature = "bitpacking")]
             validate_leaf_type(compression, &data_type)?;
-            let decoder =
-                decompressors.create_miniblock_decompressor(compression, decompressors)?;
-            if v.num_buffers != decoder.num_buffers() as u64 {
+            let codec_buffers = match expected_chunked_num_buffers(compression) {
+                Some(n) => n,
+                None => decompressors
+                    .create_miniblock_decompressor(compression, decompressors)?
+                    .num_buffers() as u64,
+            };
+            if v.num_buffers != codec_buffers {
                 return Err(Error::invalid_input(format!(
                     "Planar chunk declares {} value buffers, codec requires {}",
-                    v.num_buffers,
-                    decoder.num_buffers()
+                    v.num_buffers, codec_buffers
                 )));
             }
             if let Some(levels) = &v.levels
