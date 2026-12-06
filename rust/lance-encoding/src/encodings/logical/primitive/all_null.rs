@@ -1104,6 +1104,44 @@ impl StructuralPageScheduler for SimpleAllNullScheduler {
         Ok(())
     }
 
+    fn plan_decode_ranges_sync(
+        &self,
+        ranges: &[Range<u64>],
+    ) -> Option<Result<super::PlannedPageDecode>> {
+        let num_values = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        Some(Ok(super::PlannedPageDecode {
+            byte_ranges: Vec::new(),
+            decode: Box::new(move |_| {
+                Box::new(SimpleAllNullDecodePageTask { num_values }).decode()
+            }),
+        }))
+    }
+
+    fn plan_single_row_flat(&self, _row: u64) -> Option<(Range<u64>, u64, u64)> {
+        Some((0..0, 1, 0))
+    }
+
+    fn decode_single_row_raw(
+        &self,
+        _chunk_bytes: &[u8],
+        _items_in_chunk: u64,
+        _offset_in_chunk: u64,
+        _width: usize,
+        _out: &mut [u8],
+    ) -> Option<Result<bool>> {
+        Some(Ok(false))
+    }
+
+    fn decode_single_row_array(
+        &self,
+        _chunk_bytes: &[u8],
+        _items_in_chunk: u64,
+        _offset_in_chunk: u64,
+        data_type: &arrow_schema::DataType,
+    ) -> Option<Result<arrow_array::ArrayRef>> {
+        super::miniblock_decode::single_null_primitive_array(data_type).map(Ok)
+    }
+
     fn schedule_ranges(
         &self,
         ranges: &[Range<u64>],

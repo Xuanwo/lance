@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{iter, vec};
 
 #[cfg(feature = "bitpacking")]
@@ -48,6 +48,122 @@ use super::{
     CachedPageData, LoadedChunk, MAX_LEGACY_RLE_LEVELS, MINIBLOCK_ALIGNMENT, PageInitialization,
     PageInitializationBuffers, PageLoadTask, PlannedPageDecode, StructuralPageScheduler,
 };
+
+/// Byte width of fixed-width Arrow primitive types supported by the single-row
+/// zero-boxing fast path.
+#[inline]
+pub(super) fn primitive_type_byte_width(data_type: &arrow_schema::DataType) -> Option<usize> {
+    use arrow_schema::DataType;
+    match data_type {
+        DataType::Int8 | DataType::UInt8 => Some(1),
+        DataType::Int16 | DataType::UInt16 => Some(2),
+        DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => Some(4),
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Date64 => Some(8),
+        _ => None,
+    }
+}
+
+/// Return a cached 1-element all-null Arrow primitive array without heap allocation.
+pub(super) fn single_null_primitive_array(
+    data_type: &arrow_schema::DataType,
+) -> Option<arrow_array::ArrayRef> {
+    use arrow_array::{ArrayRef, PrimitiveArray, types};
+    use arrow_schema::DataType;
+
+    macro_rules! cached_null {
+        ($ty:ty) => {{
+            static NULL_ARR: OnceLock<ArrayRef> = OnceLock::new();
+            Some(
+                NULL_ARR
+                    .get_or_init(|| Arc::new(PrimitiveArray::<$ty>::new_null(1)))
+                    .clone(),
+            )
+        }};
+    }
+
+    match data_type {
+        DataType::Int8 => cached_null!(types::Int8Type),
+        DataType::UInt8 => cached_null!(types::UInt8Type),
+        DataType::Int16 => cached_null!(types::Int16Type),
+        DataType::UInt16 => cached_null!(types::UInt16Type),
+        DataType::Int32 => cached_null!(types::Int32Type),
+        DataType::UInt32 => cached_null!(types::UInt32Type),
+        DataType::Float32 => cached_null!(types::Float32Type),
+        DataType::Date32 => cached_null!(types::Date32Type),
+        DataType::Int64 => cached_null!(types::Int64Type),
+        DataType::UInt64 => cached_null!(types::UInt64Type),
+        DataType::Float64 => cached_null!(types::Float64Type),
+        DataType::Date64 => cached_null!(types::Date64Type),
+        _ => None,
+    }
+}
+
+/// Construct a 1-element non-null primitive array viewing 8-byte slab slot `slot_index`.
+///
+/// The caller must ensure `buf` is at least `(slot_index + 1) * 8` bytes long and
+/// 8-byte aligned (which Arrow's `Buffer` / `MutableBuffer` guarantees).
+#[inline]
+pub(super) fn primitive_array_from_slab(
+    buf: arrow_buffer::Buffer,
+    slot_index: usize,
+    data_type: &arrow_schema::DataType,
+) -> Option<arrow_array::ArrayRef> {
+    use arrow_array::{ArrayRef, PrimitiveArray, types};
+    use arrow_schema::DataType;
+
+    let arr: ArrayRef = match data_type {
+        DataType::Int8 => Arc::new(PrimitiveArray::<types::Int8Type>::new(
+            ScalarBuffer::new(buf, slot_index * 8, 1),
+            None,
+        )),
+        DataType::UInt8 => Arc::new(PrimitiveArray::<types::UInt8Type>::new(
+            ScalarBuffer::new(buf, slot_index * 8, 1),
+            None,
+        )),
+        DataType::Int16 => Arc::new(PrimitiveArray::<types::Int16Type>::new(
+            ScalarBuffer::new(buf, slot_index * 4, 1),
+            None,
+        )),
+        DataType::UInt16 => Arc::new(PrimitiveArray::<types::UInt16Type>::new(
+            ScalarBuffer::new(buf, slot_index * 4, 1),
+            None,
+        )),
+        DataType::Int32 => Arc::new(PrimitiveArray::<types::Int32Type>::new(
+            ScalarBuffer::new(buf, slot_index * 2, 1),
+            None,
+        )),
+        DataType::UInt32 => Arc::new(PrimitiveArray::<types::UInt32Type>::new(
+            ScalarBuffer::new(buf, slot_index * 2, 1),
+            None,
+        )),
+        DataType::Float32 => Arc::new(PrimitiveArray::<types::Float32Type>::new(
+            ScalarBuffer::new(buf, slot_index * 2, 1),
+            None,
+        )),
+        DataType::Date32 => Arc::new(PrimitiveArray::<types::Date32Type>::new(
+            ScalarBuffer::new(buf, slot_index * 2, 1),
+            None,
+        )),
+        DataType::Int64 => Arc::new(PrimitiveArray::<types::Int64Type>::new(
+            ScalarBuffer::new(buf, slot_index, 1),
+            None,
+        )),
+        DataType::UInt64 => Arc::new(PrimitiveArray::<types::UInt64Type>::new(
+            ScalarBuffer::new(buf, slot_index, 1),
+            None,
+        )),
+        DataType::Float64 => Arc::new(PrimitiveArray::<types::Float64Type>::new(
+            ScalarBuffer::new(buf, slot_index, 1),
+            None,
+        )),
+        DataType::Date64 => Arc::new(PrimitiveArray::<types::Date64Type>::new(
+            ScalarBuffer::new(buf, slot_index, 1),
+            None,
+        )),
+        _ => return None,
+    };
+    Some(arr)
+}
 
 /// A mini-block chunk that has been decoded and decompressed
 #[cfg(test)]
@@ -2969,25 +3085,15 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         Some((byte_range, items_in_chunk, offset_in_chunk))
     }
 
-    fn decode_single_row_array(
+    fn decode_single_row_raw(
         &self,
         chunk_bytes: &[u8],
         items_in_chunk: u64,
         offset_in_chunk: u64,
-        data_type: &arrow_schema::DataType,
-    ) -> Option<Result<arrow_array::ArrayRef>> {
-        use arrow_array::{ArrayRef, PrimitiveArray, types};
-        use arrow_buffer::{Buffer, ScalarBuffer};
-        use arrow_schema::DataType;
-
-        let width = match data_type {
-            DataType::Int8 | DataType::UInt8 => 1usize,
-            DataType::Int16 | DataType::UInt16 => 2,
-            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => 4,
-            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Date64 => 8,
-            _ => return None,
-        };
-
+        width: usize,
+        out: &mut [u8],
+    ) -> Option<Result<bool>> {
+        debug_assert_eq!(out.len(), width);
         let num_buffers = self.num_buffers as usize;
         if num_buffers == 0 || num_buffers > 2 {
             return None;
@@ -3040,27 +3146,13 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                 Ok(lvl) => lvl,
                 Err(err) => return Some(Err(err)),
             };
-            if level > max_visible_level(&self.def_meaning) {
-                let null_arr: ArrayRef = match data_type {
-                    DataType::Int8 => Arc::new(PrimitiveArray::<types::Int8Type>::new_null(1)),
-                    DataType::UInt8 => Arc::new(PrimitiveArray::<types::UInt8Type>::new_null(1)),
-                    DataType::Int16 => Arc::new(PrimitiveArray::<types::Int16Type>::new_null(1)),
-                    DataType::UInt16 => Arc::new(PrimitiveArray::<types::UInt16Type>::new_null(1)),
-                    DataType::Int32 => Arc::new(PrimitiveArray::<types::Int32Type>::new_null(1)),
-                    DataType::UInt32 => Arc::new(PrimitiveArray::<types::UInt32Type>::new_null(1)),
-                    DataType::Float32 => {
-                        Arc::new(PrimitiveArray::<types::Float32Type>::new_null(1))
-                    }
-                    DataType::Date32 => Arc::new(PrimitiveArray::<types::Date32Type>::new_null(1)),
-                    DataType::Int64 => Arc::new(PrimitiveArray::<types::Int64Type>::new_null(1)),
-                    DataType::UInt64 => Arc::new(PrimitiveArray::<types::UInt64Type>::new_null(1)),
-                    DataType::Float64 => {
-                        Arc::new(PrimitiveArray::<types::Float64Type>::new_null(1))
-                    }
-                    DataType::Date64 => Arc::new(PrimitiveArray::<types::Date64Type>::new_null(1)),
-                    _ => return None,
-                };
-                return Some(Ok(null_arr));
+            // `plan_single_row_flat` restricts `def_meaning` to `[AllValidItem]` or
+            // `[NullableItem]`, so level 0 is valid and level 1 is null.
+            if level > 1 {
+                return None;
+            }
+            if level == 1 {
+                return Some(Ok(false));
             }
         }
 
@@ -3074,70 +3166,41 @@ impl StructuralPageScheduler for MiniBlockScheduler {
             offset = end.checked_add(pad_bytes::<MINIBLOCK_ALIGNMENT>(end))?;
         }
 
-        let mut raw = [0u8; 8];
         match self.value_decompressor.decompress_single_fixed(
             &val_slices[..num_buffers],
             items_in_chunk,
             offset_in_chunk,
+            out,
+        )? {
+            Ok(()) => Some(Ok(true)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn decode_single_row_array(
+        &self,
+        chunk_bytes: &[u8],
+        items_in_chunk: u64,
+        offset_in_chunk: u64,
+        data_type: &arrow_schema::DataType,
+    ) -> Option<Result<arrow_array::ArrayRef>> {
+        let width = primitive_type_byte_width(data_type)?;
+        let mut raw = [0u8; 8];
+        let is_valid = match self.decode_single_row_raw(
+            chunk_bytes,
+            items_in_chunk,
+            offset_in_chunk,
+            width,
             &mut raw[..width],
         )? {
-            Ok(()) => {}
+            Ok(v) => v,
             Err(err) => return Some(Err(err)),
-        }
-
-        let buf = Buffer::from_slice_ref(&raw[..width]);
-        let arr: ArrayRef = match data_type {
-            DataType::Int8 => Arc::new(PrimitiveArray::<types::Int8Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::UInt8 => Arc::new(PrimitiveArray::<types::UInt8Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Int16 => Arc::new(PrimitiveArray::<types::Int16Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::UInt16 => Arc::new(PrimitiveArray::<types::UInt16Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Int32 => Arc::new(PrimitiveArray::<types::Int32Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::UInt32 => Arc::new(PrimitiveArray::<types::UInt32Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Float32 => Arc::new(PrimitiveArray::<types::Float32Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Date32 => Arc::new(PrimitiveArray::<types::Date32Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Int64 => Arc::new(PrimitiveArray::<types::Int64Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::UInt64 => Arc::new(PrimitiveArray::<types::UInt64Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Float64 => Arc::new(PrimitiveArray::<types::Float64Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            DataType::Date64 => Arc::new(PrimitiveArray::<types::Date64Type>::new(
-                ScalarBuffer::new(buf, 0, 1),
-                None,
-            )),
-            _ => return None,
         };
-        Some(Ok(arr))
+        if !is_valid {
+            return single_null_primitive_array(data_type).map(Ok);
+        }
+        let buf = arrow_buffer::Buffer::from_slice_ref(&raw[..width]);
+        primitive_array_from_slab(buf, 0, data_type).map(Ok)
     }
 
     fn schedule_ranges(

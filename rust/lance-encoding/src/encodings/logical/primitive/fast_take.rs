@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{ArrayRef, RecordBatch, make_array};
+use arrow_buffer::{Buffer, MutableBuffer};
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::FutureExt;
@@ -41,6 +42,9 @@ use super::field::{
     StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldScheduler, cache_initialized_page,
     read_page_initialization_buffers,
 };
+use super::miniblock_decode::{
+    primitive_array_from_slab, primitive_type_byte_width, single_null_primitive_array,
+};
 use super::{PageDataCacheKey, PlannedPageDecode, StructuralPageScheduler};
 
 /// Outcome of [`FastTakeCache::try_take_single_batch`] or
@@ -61,6 +65,9 @@ pub enum FastTakeOutcome {
 #[derive(Debug)]
 pub struct FastTakePlan {
     columns: Box<[Arc<CachedPrimitiveColumn>]>,
+    /// Precomputed per-column byte widths when every column is a supported fixed-width
+    /// primitive type, enabling single-slab multi-column 1-row decoding.
+    primitive_widths: Option<Box<[usize]>>,
     batch_schema: Arc<ArrowSchema>,
 }
 
@@ -509,8 +516,13 @@ impl FastTakeCache {
             };
             columns.push(col.clone());
         }
+        let primitive_widths: Option<Vec<usize>> = columns
+            .iter()
+            .map(|col| primitive_type_byte_width(&col.arrow_data_type))
+            .collect();
         Ok(Some(Arc::new(FastTakePlan {
             columns: columns.into_boxed_slice(),
+            primitive_widths: primitive_widths.map(Vec::into_boxed_slice),
             batch_schema,
         })))
     }
@@ -548,6 +560,15 @@ impl FastTakeCache {
 
     /// Ultra-fast zero-boxing single-row path when every column in `plan` has its
     /// target page already initialized and supports direct single-row primitive decode.
+    pub fn try_take_single_row_sync(
+        &self,
+        plan: &FastTakePlan,
+        row: u64,
+        io: &dyn EncodingsIo,
+    ) -> Option<Result<RecordBatch>> {
+        self.try_take_single_row_flat_sync(plan, row, io)
+    }
+
     fn try_take_single_row_flat_sync(
         &self,
         plan: &FastTakePlan,
@@ -561,12 +582,12 @@ impl FastTakeCache {
             let page_sched = col.pages[page_idx].get()?;
             let (byte_range, items_in_chunk, offset_in_chunk) =
                 page_sched.plan_single_row_flat(local_row)?;
-            let fetched = match io.try_submit_request_sync(std::slice::from_ref(&byte_range), 0)? {
-                Ok(v) => v,
+            let fetched = match io.try_submit_single_range_sync(byte_range, 0)? {
+                Ok(b) => b,
                 Err(err) => return Some(Err(err)),
             };
             let arr = match page_sched.decode_single_row_array(
-                &fetched[0],
+                &fetched,
                 items_in_chunk,
                 offset_in_chunk,
                 &col.arrow_data_type,
@@ -586,7 +607,9 @@ impl FastTakeCache {
         }
 
         // Multi-column 1-row flat path: zero Box<dyn FnOnce>, zero String clones,
-        // zero per-column Vec<Range>/Vec<Bytes>, single coalesced I/O request.
+        // single coalesced I/O request, and a single shared Arrow Buffer slab for
+        // all fixed-width primitive columns (1 heap allocation instead of N).
+        let widths = plan.primitive_widths.as_deref()?;
         let num_cols = cols.len();
         let mut entries: Vec<(
             &CachedPrimitiveColumn,
@@ -618,31 +641,37 @@ impl FastTakeCache {
             ));
         }
 
-        let arrays = if already_sorted {
+        let mut slab = MutableBuffer::from_len_zeroed(num_cols * 8);
+        let slab_slice = slab.as_slice_mut();
+        let mut valid_words = vec![0u64; num_cols.div_ceil(64)];
+
+        if already_sorted {
             let fetched = match io.try_submit_request_sync(&ranges, 0)? {
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            let mut arrays = Vec::with_capacity(num_cols);
-            for ((col, page_sched, items, offset), buf) in entries.into_iter().zip(fetched.iter()) {
-                let arr = match page_sched.decode_single_row_array(
-                    buf,
-                    items,
-                    offset,
-                    &col.arrow_data_type,
-                )? {
-                    Ok(a) => a,
-                    Err(err) => {
-                        return Some(Err(with_column_context(
-                            &col.target_field.name,
-                            col.target_field.id,
-                            err,
-                        )));
-                    }
-                };
-                arrays.push(arr);
+            for (col_idx, (((col, page_sched, items, offset), buf), &width)) in entries
+                .iter()
+                .zip(fetched.iter())
+                .zip(widths.iter())
+                .enumerate()
+            {
+                let slot = &mut slab_slice[col_idx * 8..col_idx * 8 + width];
+                let is_valid =
+                    match page_sched.decode_single_row_raw(buf, *items, *offset, width, slot)? {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Some(Err(with_column_context(
+                                &col.target_field.name,
+                                col.target_field.id,
+                                err,
+                            )));
+                        }
+                    };
+                if is_valid {
+                    valid_words[col_idx / 64] |= 1u64 << (col_idx % 64);
+                }
             }
-            arrays
         } else {
             let mut indexed: Vec<(usize, Range<u64>)> = ranges.into_iter().enumerate().collect();
             indexed.sort_unstable_by_key(|(_, r)| (r.start, r.end));
@@ -651,28 +680,38 @@ impl FastTakeCache {
                 Ok(v) => v,
                 Err(err) => return Some(Err(err)),
             };
-            let mut arrays: Vec<Option<ArrayRef>> = vec![None; num_cols];
             for ((orig_idx, _), buf) in indexed.into_iter().zip(fetched.iter()) {
                 let (col, page_sched, items, offset) = entries[orig_idx];
-                let arr = match page_sched.decode_single_row_array(
-                    buf,
-                    items,
-                    offset,
-                    &col.arrow_data_type,
-                )? {
-                    Ok(a) => a,
-                    Err(err) => {
-                        return Some(Err(with_column_context(
-                            &col.target_field.name,
-                            col.target_field.id,
-                            err,
-                        )));
-                    }
-                };
-                arrays[orig_idx] = Some(arr);
+                let width = widths[orig_idx];
+                let slot = &mut slab_slice[orig_idx * 8..orig_idx * 8 + width];
+                let is_valid =
+                    match page_sched.decode_single_row_raw(buf, items, offset, width, slot)? {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Some(Err(with_column_context(
+                                &col.target_field.name,
+                                col.target_field.id,
+                                err,
+                            )));
+                        }
+                    };
+                if is_valid {
+                    valid_words[orig_idx / 64] |= 1u64 << (orig_idx % 64);
+                }
             }
-            arrays.into_iter().map(|a| a.unwrap()).collect::<Vec<_>>()
-        };
+        }
+
+        let slab_buf: Buffer = slab.into();
+        let mut arrays = Vec::with_capacity(num_cols);
+        for (col_idx, col) in cols.iter().enumerate() {
+            let is_valid = (valid_words[col_idx / 64] >> (col_idx % 64)) & 1 != 0;
+            let arr = if is_valid {
+                primitive_array_from_slab(slab_buf.clone(), col_idx, &col.arrow_data_type)?
+            } else {
+                single_null_primitive_array(&col.arrow_data_type)?
+            };
+            arrays.push(arr);
+        }
 
         Some(RecordBatch::try_new(plan.batch_schema.clone(), arrays).map_err(Error::from))
     }

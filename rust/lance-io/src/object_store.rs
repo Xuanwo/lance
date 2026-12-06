@@ -356,6 +356,12 @@ pub struct ObjectStore {
     // A capability belongs to the selected physical backend. Public callers
     // can replace `inner` on a clone, in which case the capability no longer applies.
     mutation_backend: Option<(MutationBackend, std::sync::Weak<dyn OSObjectStore>)>,
+    // Direct handle to the in-memory backend for zero-allocation synchronous range reads.
+    // Disabled automatically if `inner` is replaced or wrapped by a custom wrapper.
+    fast_memory: Option<(
+        Arc<providers::memory::FastMemoryStore>,
+        std::sync::Weak<dyn OSObjectStore>,
+    )>,
     // Bind the provider's commit policy to the selected inner store as well.
     commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
     // Provider-owned native directory operations for rooted local stores.
@@ -1189,6 +1195,7 @@ impl ObjectStore {
                 external_blob_inner,
                 _external_blob_origin: None,
                 mutation_backend: None,
+                fast_memory: None,
                 commit_handler_type: None,
                 local_dir_operations: None,
                 local_fsync: false,
@@ -1324,6 +1331,17 @@ impl ObjectStore {
             original
                 .ptr_eq(&Arc::downgrade(&self.inner))
                 .then_some(*kind)
+        })
+    }
+
+    pub(crate) fn fast_memory_backend(&self) -> Option<Arc<providers::memory::FastMemoryStore>> {
+        if self.has_wrapper() {
+            return None;
+        }
+        self.fast_memory.as_ref().and_then(|(backend, original)| {
+            original
+                .ptr_eq(&Arc::downgrade(&self.inner))
+                .then(|| backend.clone())
         })
     }
 
@@ -1759,7 +1777,11 @@ impl ObjectStore {
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
-                .with_in_memory(self.scheme == "memory")
+                .with_in_memory(matches!(self.scheme.as_str(), "memory" | "shared-memory"))
+                .with_fast_memory(
+                    self.fast_memory_backend()
+                        .map(|backend| (backend, self.io_tracker.clone())),
+                )
                 .with_io_parallelism(io_parallelism),
             )),
         }
@@ -1871,7 +1893,11 @@ impl ObjectStore {
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
-                .with_in_memory(self.scheme == "memory")
+                .with_in_memory(matches!(self.scheme.as_str(), "memory" | "shared-memory"))
+                .with_fast_memory(
+                    self.fast_memory_backend()
+                        .map(|backend| (backend, self.io_tracker.clone())),
+                )
                 .with_io_parallelism(io_parallelism),
             )),
         }
@@ -3532,6 +3558,7 @@ impl ObjectStore {
             external_blob_inner,
             _external_blob_origin: None,
             mutation_backend: None,
+            fast_memory: None,
             commit_handler_type: None,
             local_dir_operations: None,
             local_fsync: false,

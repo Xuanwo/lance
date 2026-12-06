@@ -7,26 +7,27 @@ use std::{
 };
 
 use crate::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, providers::memory::MemoryStoreProvider,
+    ObjectStore, ObjectStoreParams, ObjectStoreProvider,
+    providers::memory::{FastMemoryStore, MemoryStoreProvider},
 };
 use lance_core::error::Result;
-use object_store::{memory::InMemory, path::Path};
+use object_store::path::Path;
 use url::Url;
 
 /// Process-global pool of in-memory backends keyed by URL authority.
 ///
 /// Different authorities map to different backends (act as "buckets"); same
-/// authority across any caller in the process resolves to the same `Arc<InMemory>`.
+/// authority across any caller in the process resolves to the same `Arc<FastMemoryStore>`.
 /// The pool grows for the lifetime of the process — entries are never evicted.
-static SHARED_BACKENDS: LazyLock<Mutex<HashMap<String, Arc<InMemory>>>> =
+static SHARED_BACKENDS: LazyLock<Mutex<HashMap<String, Arc<FastMemoryStore>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn shared_backend_for(url: &Url) -> Arc<InMemory> {
+fn shared_backend_for(url: &Url) -> Arc<FastMemoryStore> {
     SHARED_BACKENDS
         .lock()
         .expect("SHARED_BACKENDS mutex poisoned")
         .entry(url.authority().to_string())
-        .or_insert_with(|| Arc::new(InMemory::new()))
+        .or_insert_with(|| Arc::new(FastMemoryStore::new()))
         .clone()
 }
 

@@ -77,6 +77,27 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Attempt to fulfill a single byte-range request synchronously without
+    /// allocating a `Vec<Bytes>`.
+    ///
+    /// Defaults to delegating to [`Self::try_submit_request_sync`].
+    fn try_submit_single_range_sync(
+        &self,
+        range: Range<u64>,
+        priority: u64,
+    ) -> Option<Result<Bytes>> {
+        self.try_submit_request_sync(std::slice::from_ref(&range), priority)
+            .map(|res| {
+                res.and_then(|mut bufs| {
+                    bufs.pop().ok_or_else(|| {
+                        lance_core::Error::internal(
+                            "try_submit_request_sync returned empty buffer list for single range",
+                        )
+                    })
+                })
+            })
+    }
+
     /// Submit an I/O request with a single range
     ///
     /// This is just a utitliy function that wraps [`EncodingsIo::submit_request`] for the common
@@ -174,6 +195,26 @@ impl BufferScheduler {
 }
 
 impl EncodingsIo for BufferScheduler {
+    fn try_submit_single_range_sync(
+        &self,
+        range: Range<u64>,
+        _priority: u64,
+    ) -> Option<Result<Bytes>> {
+        Some(Ok(self.satisfy_request(range)))
+    }
+
+    fn try_submit_request_sync(
+        &self,
+        ranges: &[Range<u64>],
+        _priority: u64,
+    ) -> Option<Result<Vec<Bytes>>> {
+        Some(Ok(ranges
+            .iter()
+            .cloned()
+            .map(|range| self.satisfy_request(range))
+            .collect()))
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

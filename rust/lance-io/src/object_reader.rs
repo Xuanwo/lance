@@ -90,6 +90,10 @@ pub struct CloudObjectReader {
     download_retry_count: usize,
     observe_transport: bool,
     is_in_memory: bool,
+    fast_memory: Option<(
+        Arc<crate::object_store::providers::memory::FastMemoryStore>,
+        crate::utils::tracking_store::IOTracker,
+    )>,
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -133,6 +137,7 @@ impl CloudObjectReader {
             download_retry_count,
             observe_transport: true,
             is_in_memory: false,
+            fast_memory: None,
         })
     }
 
@@ -154,6 +159,17 @@ impl CloudObjectReader {
 
     pub(crate) fn with_in_memory(mut self, is_in_memory: bool) -> Self {
         self.is_in_memory = is_in_memory;
+        self
+    }
+
+    pub(crate) fn with_fast_memory(
+        mut self,
+        fast_memory: Option<(
+            Arc<crate::object_store::providers::memory::FastMemoryStore>,
+            crate::utils::tracking_store::IOTracker,
+        )>,
+    ) -> Self {
+        self.fast_memory = fast_memory;
         self
     }
 
@@ -414,6 +430,19 @@ impl Reader for CloudObjectReader {
     }
 
     fn try_get_range_sync(&self, range: Range<u64>) -> Option<OSResult<Bytes>> {
+        if let Some((fast_memory, io_tracker)) = &self.fast_memory {
+            if let Err(error) = buffer_length(&range) {
+                return Some(Err(error));
+            }
+            let metrics = io_tracker.begin_io("get");
+            let result = fast_memory.get_range_sync(&self.path, range.clone());
+            let bytes_len = result.as_ref().map_or(0, |b| b.len() as u64);
+            metrics.record(&result, bytes_len);
+            if result.is_ok() {
+                io_tracker.record_read_ref("get_range", &self.path, bytes_len, Some(range));
+            }
+            return Some(result);
+        }
         if !self.is_in_memory {
             return None;
         }
@@ -719,6 +748,18 @@ impl Reader for SmallReader {
     fn size(&self) -> BoxFuture<'_, OSResult<usize>> {
         let size = self.inner.size;
         Box::pin(async move { Ok(size) })
+    }
+
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<OSResult<Bytes>> {
+        let state = self.inner.state.lock().ok()?;
+        let bytes = match &*state {
+            SmallReaderState::Finished(Ok(bytes)) => bytes.clone(),
+            _ => return None,
+        };
+        drop(state);
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        Some(self.inner.slice(bytes, start..end))
     }
 
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, OSResult<Bytes>> {

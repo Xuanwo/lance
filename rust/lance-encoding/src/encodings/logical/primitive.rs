@@ -251,6 +251,23 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Decode a single row's raw fixed-width bytes into `out` (length `width`),
+    /// returning `Some(Ok(true))` if valid, `Some(Ok(false))` if null, or `None`
+    /// if this page does not support direct single-row raw decoding.
+    ///
+    /// Allows multi-column callers to pack all column values into one shared
+    /// slab allocation instead of allocating a separate Arrow `Buffer` per column.
+    fn decode_single_row_raw(
+        &self,
+        _chunk_bytes: &[u8],
+        _items_in_chunk: u64,
+        _offset_in_chunk: u64,
+        _width: usize,
+        _out: &mut [u8],
+    ) -> Option<Result<bool>> {
+        None
+    }
+
     /// Decode a single row directly into a 1-element Arrow array from raw chunk bytes,
     /// bypassing `DecodeMiniBlockTask`, `DataBlock`, `RepDefUnraveler`, and `ArrayData`
     /// validation on the point-lookup hot path.

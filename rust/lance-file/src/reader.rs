@@ -590,6 +590,35 @@ impl SingleBatchRanges {
     }
 }
 
+/// Extract a validated single row index when `params` is a 1-element `Indices`
+/// request within `read_len` and `batch_size > 0`, bypassing `SingleBatchRanges`.
+#[inline]
+fn extract_single_row_index(
+    params: &ReadBatchParams,
+    read_len: u64,
+    batch_size: u32,
+) -> Result<Option<u64>> {
+    if batch_size == 0 {
+        return Ok(None);
+    }
+    let ReadBatchParams::Indices(indices) = params else {
+        return Ok(None);
+    };
+    if indices.len() != 1 {
+        return Ok(None);
+    }
+    if indices.null_count() > 0 {
+        return Err(Error::invalid_input("Null value in indices array"));
+    }
+    let idx = indices.values()[0] as u64;
+    if idx >= read_len {
+        return Err(Error::invalid_input(format!(
+            "cannot read {params:?} from columns with {read_len} rows"
+        )));
+    }
+    Ok(Some(idx))
+}
+
 /// Validate `params` against `read_len` and, if the selection fits in a single batch
 /// of at most `batch_size` non-zero rows, convert it to sorted, non-overlapping ranges.
 ///
@@ -2524,6 +2553,23 @@ impl DecodeEngine {
         Ok(self.base_plan.get().unwrap())
     }
 
+    /// Lock-free borrowed lookup of the cached [`CachedProjectedPlan`] on hit,
+    /// avoiding an `Arc::clone` + drop on the point-lookup hot path.
+    #[inline]
+    pub(crate) fn try_cached_projected_plan(
+        &self,
+        projection: &ReaderProjection,
+    ) -> Option<&CachedProjectedPlan> {
+        let cached = self.first_projected_plan.get()?;
+        if Arc::ptr_eq(&cached.input_schema, &projection.schema)
+            && cached.input_indices == projection.column_indices
+        {
+            Some(cached.as_ref())
+        } else {
+            None
+        }
+    }
+
     /// Lock-free lookup/build of a [`CachedProjectedPlan`] for explicit subset
     /// projections, avoiding repeated `projection.clone()`, blob expansion,
     /// projection validation, and `ArrowSchema` construction on hot take loops.
@@ -3081,35 +3127,57 @@ impl FileReader {
         if filter.is_noop()
             && self.core.options.batch_size_bytes.is_none()
             && let Some(fast_take) = &self.core.fast_take
-            && let Some(proj_plan) = self
-                .core
-                .get_or_build_projected_plan(&self.metadata, &projection)?
-            && let Some((ranges, _)) =
-                params_to_single_batch_ranges(&params, proj_plan.read_len, batch_size)?
-            && let Some(outcome) = fast_take
-                .try_take_plan_single_batch(
-                    &proj_plan.fast_take_plan,
-                    ranges.as_slice(),
-                    &self.core.scheduler,
-                    &self.core.cache,
-                )
-                .await?
         {
-            let stream_schema = proj_plan
-                .output_schema
-                .clone()
-                .unwrap_or_else(|| proj_plan.arrow_schema.clone());
-            let outcome = apply_output_projection(outcome, proj_plan.output_schema.clone())?;
-            return Ok(match outcome {
-                FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
+            if let Some(proj_plan) = self.core.try_cached_projected_plan(&projection)
+                && let Some(row) =
+                    extract_single_row_index(&params, proj_plan.read_len, batch_size)?
+                && let Some(sync_res) = fast_take.try_take_single_row_sync(
+                    &proj_plan.fast_take_plan,
+                    row,
+                    self.core.scheduler.as_ref(),
+                )
+            {
+                let batch = sync_res?;
+                let (batch, stream_schema) = if let Some(output) = &proj_plan.output_schema {
+                    (batch.project_by_schema(output)?, output.clone())
+                } else {
+                    (batch, proj_plan.arrow_schema.clone())
+                };
+                return Ok(Box::pin(SingleRecordBatchStream {
                     schema: stream_schema,
                     batch: Some(batch),
-                }),
-                FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
-                    schema: stream_schema,
-                    fut: Some(fut),
-                }),
-            });
+                }));
+            }
+            if let Some(proj_plan) = self
+                .core
+                .get_or_build_projected_plan(&self.metadata, &projection)?
+                && let Some((ranges, _)) =
+                    params_to_single_batch_ranges(&params, proj_plan.read_len, batch_size)?
+                && let Some(outcome) = fast_take
+                    .try_take_plan_single_batch(
+                        &proj_plan.fast_take_plan,
+                        ranges.as_slice(),
+                        &self.core.scheduler,
+                        &self.core.cache,
+                    )
+                    .await?
+            {
+                let stream_schema = proj_plan
+                    .output_schema
+                    .clone()
+                    .unwrap_or_else(|| proj_plan.arrow_schema.clone());
+                let outcome = apply_output_projection(outcome, proj_plan.output_schema.clone())?;
+                return Ok(match outcome {
+                    FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
+                        schema: stream_schema,
+                        batch: Some(batch),
+                    }),
+                    FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
+                        schema: stream_schema,
+                        fut: Some(fut),
+                    }),
+                });
+            }
         }
         let schema = projection.schema.clone();
         let tasks = self
@@ -3131,33 +3199,15 @@ impl FileReader {
                 && self.core.options.batch_size_bytes.is_none()
                 && let (Some(fast_take), Some(ft_plan)) =
                     (&self.core.fast_take, &plan.fast_take_plan)
-                && let Some((ranges, _)) =
-                    params_to_single_batch_ranges(&params, plan.read_len, batch_size)?
             {
-                let batch_opt = if let Some(sync_res) = fast_take.try_take_plan_single_batch_sync(
-                    ft_plan,
-                    ranges.as_slice(),
-                    self.core.scheduler.as_ref(),
-                ) {
-                    Some(sync_res?)
-                } else {
-                    WAITER_RT.block_on(async {
-                        match fast_take
-                            .try_take_plan_single_batch(
-                                ft_plan,
-                                ranges.as_slice(),
-                                &self.core.scheduler,
-                                &self.core.cache,
-                            )
-                            .await?
-                        {
-                            Some(FastTakeOutcome::Ready(batch)) => Ok::<_, Error>(Some(batch)),
-                            Some(FastTakeOutcome::Async(fut)) => Ok(Some(fut.await?)),
-                            None => Ok(None),
-                        }
-                    })?
-                };
-                if let Some(batch) = batch_opt {
+                if let Some(row) = extract_single_row_index(&params, plan.read_len, batch_size)?
+                    && let Some(sync_res) = fast_take.try_take_single_row_sync(
+                        ft_plan,
+                        row,
+                        self.core.scheduler.as_ref(),
+                    )
+                {
+                    let batch = sync_res?;
                     let (batch, schema) = if let Some(output) = &plan.output_schema {
                         (batch.project_by_schema(output)?, output.clone())
                     } else {
@@ -3167,6 +3217,45 @@ impl FileReader {
                         schema,
                         batch: Some(batch),
                     }));
+                }
+                if let Some((ranges, _)) =
+                    params_to_single_batch_ranges(&params, plan.read_len, batch_size)?
+                {
+                    let batch_opt = if let Some(sync_res) = fast_take
+                        .try_take_plan_single_batch_sync(
+                            ft_plan,
+                            ranges.as_slice(),
+                            self.core.scheduler.as_ref(),
+                        ) {
+                        Some(sync_res?)
+                    } else {
+                        WAITER_RT.block_on(async {
+                            match fast_take
+                                .try_take_plan_single_batch(
+                                    ft_plan,
+                                    ranges.as_slice(),
+                                    &self.core.scheduler,
+                                    &self.core.cache,
+                                )
+                                .await?
+                            {
+                                Some(FastTakeOutcome::Ready(batch)) => Ok::<_, Error>(Some(batch)),
+                                Some(FastTakeOutcome::Async(fut)) => Ok(Some(fut.await?)),
+                                None => Ok(None),
+                            }
+                        })?
+                    };
+                    if let Some(batch) = batch_opt {
+                        let (batch, schema) = if let Some(output) = &plan.output_schema {
+                            (batch.project_by_schema(output)?, output.clone())
+                        } else {
+                            (batch, plan.arrow_schema.clone())
+                        };
+                        return Ok(Box::new(SingleRecordBatchReader {
+                            schema,
+                            batch: Some(batch),
+                        }));
+                    }
                 }
             }
             let prepared = PreparedProjection {
@@ -3189,36 +3278,17 @@ impl FileReader {
         if filter.is_noop()
             && self.core.options.batch_size_bytes.is_none()
             && let Some(fast_take) = &self.core.fast_take
-            && let Some(proj_plan) = self
-                .core
-                .get_or_build_projected_plan(&self.metadata, &projection)?
-            && let Some((ranges, _)) =
-                params_to_single_batch_ranges(&params, proj_plan.read_len, batch_size)?
         {
-            let batch_opt = if let Some(sync_res) = fast_take.try_take_plan_single_batch_sync(
-                &proj_plan.fast_take_plan,
-                ranges.as_slice(),
-                self.core.scheduler.as_ref(),
-            ) {
-                Some(sync_res?)
-            } else {
-                WAITER_RT.block_on(async {
-                    match fast_take
-                        .try_take_plan_single_batch(
-                            &proj_plan.fast_take_plan,
-                            ranges.as_slice(),
-                            &self.core.scheduler,
-                            &self.core.cache,
-                        )
-                        .await?
-                    {
-                        Some(FastTakeOutcome::Ready(batch)) => Ok::<_, Error>(Some(batch)),
-                        Some(FastTakeOutcome::Async(fut)) => Ok(Some(fut.await?)),
-                        None => Ok(None),
-                    }
-                })?
-            };
-            if let Some(batch) = batch_opt {
+            if let Some(proj_plan) = self.core.try_cached_projected_plan(&projection)
+                && let Some(row) =
+                    extract_single_row_index(&params, proj_plan.read_len, batch_size)?
+                && let Some(sync_res) = fast_take.try_take_single_row_sync(
+                    &proj_plan.fast_take_plan,
+                    row,
+                    self.core.scheduler.as_ref(),
+                )
+            {
+                let batch = sync_res?;
                 let (batch, schema) = if let Some(output) = &proj_plan.output_schema {
                     (batch.project_by_schema(output)?, output.clone())
                 } else {
@@ -3228,6 +3298,47 @@ impl FileReader {
                     schema,
                     batch: Some(batch),
                 }));
+            }
+            if let Some(proj_plan) = self
+                .core
+                .get_or_build_projected_plan(&self.metadata, &projection)?
+                && let Some((ranges, _)) =
+                    params_to_single_batch_ranges(&params, proj_plan.read_len, batch_size)?
+            {
+                let batch_opt = if let Some(sync_res) = fast_take.try_take_plan_single_batch_sync(
+                    &proj_plan.fast_take_plan,
+                    ranges.as_slice(),
+                    self.core.scheduler.as_ref(),
+                ) {
+                    Some(sync_res?)
+                } else {
+                    WAITER_RT.block_on(async {
+                        match fast_take
+                            .try_take_plan_single_batch(
+                                &proj_plan.fast_take_plan,
+                                ranges.as_slice(),
+                                &self.core.scheduler,
+                                &self.core.cache,
+                            )
+                            .await?
+                        {
+                            Some(FastTakeOutcome::Ready(batch)) => Ok::<_, Error>(Some(batch)),
+                            Some(FastTakeOutcome::Async(fut)) => Ok(Some(fut.await?)),
+                            None => Ok(None),
+                        }
+                    })?
+                };
+                if let Some(batch) = batch_opt {
+                    let (batch, schema) = if let Some(output) = &proj_plan.output_schema {
+                        (batch.project_by_schema(output)?, output.clone())
+                    } else {
+                        (batch, proj_plan.arrow_schema.clone())
+                    };
+                    return Ok(Box::new(SingleRecordBatchReader {
+                        schema,
+                        batch: Some(batch),
+                    }));
+                }
             }
         }
         let output = projection.expand_blob_descriptors(self.schema())?;
@@ -3256,32 +3367,49 @@ impl FileReader {
         if filter.is_noop()
             && self.core.options.batch_size_bytes.is_none()
             && let (Some(fast_take), Some(ft_plan)) = (&self.core.fast_take, &plan.fast_take_plan)
-            && let Some((ranges, _)) =
-                params_to_single_batch_ranges(&params, plan.read_len, batch_size)?
-            && let Some(outcome) = fast_take
-                .try_take_plan_single_batch(
-                    ft_plan,
-                    ranges.as_slice(),
-                    &self.core.scheduler,
-                    &self.core.cache,
-                )
-                .await?
         {
-            let stream_schema = plan
-                .output_schema
-                .clone()
-                .unwrap_or_else(|| plan.arrow_schema.clone());
-            let outcome = apply_output_projection(outcome, plan.output_schema.clone())?;
-            return Ok(match outcome {
-                FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
+            if let Some(row) = extract_single_row_index(&params, plan.read_len, batch_size)?
+                && let Some(sync_res) =
+                    fast_take.try_take_single_row_sync(ft_plan, row, self.core.scheduler.as_ref())
+            {
+                let batch = sync_res?;
+                let (batch, stream_schema) = if let Some(output) = &plan.output_schema {
+                    (batch.project_by_schema(output)?, output.clone())
+                } else {
+                    (batch, plan.arrow_schema.clone())
+                };
+                return Ok(Box::pin(SingleRecordBatchStream {
                     schema: stream_schema,
                     batch: Some(batch),
-                }),
-                FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
-                    schema: stream_schema,
-                    fut: Some(fut),
-                }),
-            });
+                }));
+            }
+            if let Some((ranges, _)) =
+                params_to_single_batch_ranges(&params, plan.read_len, batch_size)?
+                && let Some(outcome) = fast_take
+                    .try_take_plan_single_batch(
+                        ft_plan,
+                        ranges.as_slice(),
+                        &self.core.scheduler,
+                        &self.core.cache,
+                    )
+                    .await?
+            {
+                let stream_schema = plan
+                    .output_schema
+                    .clone()
+                    .unwrap_or_else(|| plan.arrow_schema.clone());
+                let outcome = apply_output_projection(outcome, plan.output_schema.clone())?;
+                return Ok(match outcome {
+                    FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
+                        schema: stream_schema,
+                        batch: Some(batch),
+                    }),
+                    FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
+                        schema: stream_schema,
+                        fut: Some(fut),
+                    }),
+                });
+            }
         }
         let stream_schema = plan
             .output_schema
@@ -9139,5 +9267,156 @@ mod tests {
             9
         );
         assert_eq!(validate(empty_struct, true, &[0], vec![9]).unwrap(), 9);
+    }
+
+    #[rstest::rstest]
+    #[case::v2_2(LanceFileVersion::V2_2)]
+    #[case::v2_3(LanceFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_fast_take_single_row_slab_and_rle_nulls(#[case] version: LanceFileVersion) {
+        use crate::writer::{FileWriter, FileWriterOptions};
+        use arrow_array::{Float64Array, Int32Array, Int64Array, UInt16Array, UInt32Array};
+        use lance_core::cache::LanceCache;
+        use lance_io::object_store::ObjectStore;
+        use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+        use object_store::path::Path;
+
+        let num_rows = 4096usize;
+        let c_i64 = Arc::new(Int64Array::from_iter_values(
+            (0..num_rows).map(|i| i as i64 * 1000 - 500),
+        ));
+        // Low-cardinality RLE-friendly nullable column with NULLs at every 7th row.
+        let c_rle = Arc::new(Int32Array::from_iter((0..num_rows).map(|i| {
+            if i % 7 == 0 {
+                None
+            } else {
+                Some((i / 16) as i32)
+            }
+        })));
+        // All-null column to exercise cached static null arrays.
+        let c_all_null = Arc::new(Float64Array::from(vec![None; num_rows]));
+        // Small-width primitive column to verify 8-byte slab slot stride.
+        let c_u16 = Arc::new(UInt16Array::from_iter((0..num_rows).map(|i| {
+            if i % 11 == 0 {
+                None
+            } else {
+                Some((i % 251) as u16)
+            }
+        })));
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("rle_col", DataType::Int32, true),
+            Field::new("all_null", DataType::Float64, true),
+            Field::new("small_u16", DataType::UInt16, true),
+        ]));
+        let batch =
+            RecordBatch::try_new(arrow_schema.clone(), vec![c_i64, c_rle, c_all_null, c_u16])
+                .unwrap();
+
+        let store = Arc::new(ObjectStore::memory());
+        let path = Path::from("fast_take_slab.lance");
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let writer_obj = store.create(&path).await.unwrap();
+        let opts = FileWriterOptions {
+            data_cache_bytes: Some(4 * 1024),
+            ..Default::default()
+        };
+        let mut writer: FileWriter = match version {
+            LanceFileVersion::V2_2 => {
+                versions::v2_2::Writer::try_new(writer_obj, lance_schema, opts)
+                    .unwrap()
+                    .into()
+            }
+            LanceFileVersion::V2_3 => {
+                versions::v2_3::Writer::try_new(writer_obj, lance_schema, opts)
+                    .unwrap()
+                    .into()
+            }
+            other => unreachable!("unexpected version {other:?}"),
+        };
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let file_sched = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = Arc::new(
+            FileReader::try_open(
+                file_sched,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Warm up pages and exercise both async and blocking single-row + subset projection takes.
+        let proj = versions::reader_projection_from_column_names(
+            version.resolve(),
+            reader.schema(),
+            &["rle_col", "small_u16"],
+        )
+        .unwrap();
+        for row in [0u32, 1, 7, 11, 512, 2048, 4095] {
+            let expected = batch.slice(row as usize, 1);
+
+            // Async full-schema single-row take (exercises slab path).
+            let got_async: Vec<RecordBatch> = reader
+                .read_stream(
+                    ReadBatchParams::Indices(UInt32Array::from(vec![row])),
+                    1,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(got_async.len(), 1);
+            assert_eq!(got_async[0], expected, "async mismatch at row {row}");
+
+            // Blocking full-schema single-row take (run on blocking thread per API contract).
+            let reader_clone = reader.clone();
+            let got_blocking: Vec<RecordBatch> = tokio::task::spawn_blocking(move || {
+                reader_clone
+                    .read_stream_projected_blocking(
+                        ReadBatchParams::Indices(UInt32Array::from(vec![row])),
+                        1,
+                        None,
+                        FilterExpression::no_filter(),
+                    )
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(got_blocking.len(), 1);
+            assert_eq!(got_blocking[0], expected, "blocking mismatch at row {row}");
+
+            // Subset projection single-row take (exercises borrowed CachedProjectedPlan).
+            let expected_proj = expected.project(&[1, 3]).unwrap();
+            let got_proj: Vec<RecordBatch> = reader
+                .read_stream_projected(
+                    ReadBatchParams::Indices(UInt32Array::from(vec![row])),
+                    1,
+                    1,
+                    proj.clone(),
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(got_proj.len(), 1);
+            assert_eq!(got_proj[0], expected_proj, "proj mismatch at row {row}");
+        }
     }
 }

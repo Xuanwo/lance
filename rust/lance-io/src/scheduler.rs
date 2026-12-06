@@ -1919,6 +1919,53 @@ impl FileScheduler {
         }
     }
 
+    /// Synchronously submit a single byte-range request with zero `Vec` allocation.
+    ///
+    /// Returns `Some(result)` when the range can be served immediately without
+    /// blocking (for example from an in-memory store or a Linux page-cache hit).
+    /// Returns `None` when the request must fall back to the async path.
+    pub fn try_submit_single_range_sync(&self, range: &Range<u64>) -> Option<Result<Bytes>> {
+        if self.request_planner.is_some() {
+            return None;
+        }
+        if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+            return Some(Err(error));
+        }
+        if range.is_empty() {
+            let slice = std::slice::from_ref(range);
+            self.root.stats.record_request(slice);
+            if let Some(extra_stats) = &self.extra_stats {
+                extra_stats.record_request_transform(slice, slice);
+            }
+            return Some(Ok(Bytes::new()));
+        }
+        let len = range.end - range.start;
+        if len > self.max_iop_size.min(isize::MAX as u64) {
+            return None;
+        }
+        let mut observation = ReadObservation::pending(self.extra_stats.as_ref());
+        if let Some(obs) = &mut observation {
+            obs.start();
+        }
+        let result = self.reader.try_get_range_sync(range.clone())?;
+        let slice = std::slice::from_ref(range);
+        self.root.stats.record_request(slice);
+        if let Some(extra_stats) = &self.extra_stats {
+            extra_stats.record_request_transform(slice, slice);
+        }
+        IOPS_COUNTER.fetch_add(1, Ordering::Release);
+        match result
+            .map_err(Error::from)
+            .and_then(|bytes| validate_read_length(self.reader.path(), range, bytes))
+        {
+            Ok(bytes) => {
+                BYTES_READ_COUNTER.fetch_add(len, Ordering::Release);
+                Some(Ok(bytes))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     /// Attempt to fulfill a sorted byte-range request synchronously without
     /// entering the async I/O queue or spawning tasks.
     ///
@@ -1927,44 +1974,16 @@ impl FileScheduler {
     /// hit via `preadv2(RWF_NOWAIT)`). Returns `None` on any cache miss or
     /// non-synchronous store so the caller can fall back to [`Self::submit_request`].
     pub fn try_submit_request_sync(&self, request: &[Range<u64>]) -> Option<Result<Vec<Bytes>>> {
-        if let Err(error) = validate_buffered_ranges(request) {
-            return Some(Err(error));
-        }
-
         // Fast path for a single unsplit range (the common case for point lookups
         // and mini-block chunk reads) with zero intermediate Vec allocations.
         if request.len() == 1 && self.request_planner.is_none() {
-            let range = &request[0];
-            if range.is_empty() {
-                self.root.stats.record_request(request);
-                if let Some(extra_stats) = &self.extra_stats {
-                    extra_stats.record_request_transform(request, request);
-                }
-                return Some(Ok(vec![Bytes::new()]));
+            if let Some(res) = self.try_submit_single_range_sync(&request[0]) {
+                return Some(res.map(|bytes| vec![bytes]));
             }
-            let len = range.end - range.start;
-            if len <= self.max_iop_size.min(isize::MAX as u64) {
-                let mut observation = ReadObservation::pending(self.extra_stats.as_ref());
-                if let Some(obs) = &mut observation {
-                    obs.start();
-                }
-                let result = self.reader.try_get_range_sync(range.clone())?;
-                self.root.stats.record_request(request);
-                if let Some(extra_stats) = &self.extra_stats {
-                    extra_stats.record_request_transform(request, request);
-                }
-                IOPS_COUNTER.fetch_add(1, Ordering::Release);
-                return match result
-                    .map_err(Error::from)
-                    .and_then(|bytes| validate_read_length(self.reader.path(), range, bytes))
-                {
-                    Ok(bytes) => {
-                        BYTES_READ_COUNTER.fetch_add(len, Ordering::Release);
-                        Some(Ok(vec![bytes]))
-                    }
-                    Err(err) => Some(Err(err)),
-                };
-            }
+        }
+
+        if let Err(error) = validate_buffered_ranges(request) {
+            return Some(Err(error));
         }
 
         if let Some((range_index, ranges)) = request

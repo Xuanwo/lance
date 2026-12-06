@@ -403,6 +403,7 @@ impl ObjectStoreRegistry {
     ) -> Result<Arc<ObjectStore>> {
         let mut store = provider.new_store(base_path, params).await?;
         let mutation_backend = store.selected_mutation_backend();
+        let fast_memory_backend = store.fast_memory_backend();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
@@ -446,6 +447,14 @@ impl ObjectStoreRegistry {
             && !store.has_wrapper()
         {
             store.mutation_backend = Some((kind, Arc::downgrade(&store.inner)));
+        }
+        if let Some(backend) = fast_memory_backend
+            && !store.has_wrapper()
+            && params.object_store_wrapper.is_none()
+        {
+            store.fast_memory = Some((backend, Arc::downgrade(&store.inner)));
+        } else {
+            store.fast_memory = None;
         }
 
         Ok(Arc::new(store))

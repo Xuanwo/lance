@@ -304,6 +304,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
 
         Ok(ObjectStore {
             mutation_backend: None,
+            fast_memory: None,
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

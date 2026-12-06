@@ -315,6 +315,7 @@ impl HuggingfaceStoreProvider {
             inner,
             external_blob_inner: None,
             mutation_backend: None,
+            fast_memory: None,
             _external_blob_origin: None,
             local_dir_operations: None,
             local_fsync: false,
