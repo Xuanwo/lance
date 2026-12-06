@@ -461,9 +461,8 @@ impl FastTakeCache {
         col_idx: usize,
         field: &Field,
     ) -> Result<Option<&Arc<CachedPrimitiveColumn>>> {
-        let slot = match self.columns.get(col_idx) {
-            Some(slot) => slot,
-            None => return Ok(None),
+        let Some(slot) = self.columns.get(col_idx) else {
+            return Ok(None);
         };
         if let Some(entry) = slot.get() {
             return Ok(entry.as_ref().filter(|col| {
@@ -727,10 +726,11 @@ impl FastTakeCache {
             return None;
         }
         // Zero-allocation single-row flat fast path (1..N columns).
-        if row_ranges.len() == 1 && row_ranges[0].end == row_ranges[0].start + 1 {
-            if let Some(res) = self.try_take_single_row_flat_sync(plan, row_ranges[0].start, io) {
-                return Some(res);
-            }
+        if row_ranges.len() == 1
+            && row_ranges[0].end == row_ranges[0].start + 1
+            && let Some(res) = self.try_take_single_row_flat_sync(plan, row_ranges[0].start, io)
+        {
+            return Some(res);
         }
 
         // Single-column, single-range, single-page fallback (e.g., strings / FullZip / multi-row).

@@ -2085,13 +2085,10 @@ impl BlockDecompressor for OutOfLineBitpacking {
         if self.uncompressed_bit_width != 16 || self.compressed_bit_width > 16 {
             return None;
         }
-        let num_values_usize = match usize::try_from(num_values) {
-            Ok(n) => n,
-            Err(_) => {
-                return Some(Err(Error::invalid_input(
-                    "Out-of-line bitpacking cardinality does not fit usize",
-                )));
-            }
+        let Ok(num_values_usize) = usize::try_from(num_values) else {
+            return Some(Err(Error::invalid_input(
+                "Out-of-line bitpacking cardinality does not fit usize",
+            )));
         };
         if index >= num_values_usize {
             return Some(Err(Error::corrupt_file_named(
@@ -2124,8 +2121,10 @@ impl BlockDecompressor for OutOfLineBitpacking {
         let words: std::borrow::Cow<'_, [u16]> = match bytemuck::try_cast_slice::<u8, u16>(data) {
             Ok(slice) => std::borrow::Cow::Borrowed(slice),
             Err(_) => std::borrow::Cow::Owned(
-                data.chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect(),
             ),
         };
@@ -3851,7 +3850,7 @@ mod test {
             });
             let codec = OutOfLineBitpacking::new(bit_width, uncompressed_bits);
             let (compressed, _) = codec.compress(input).unwrap();
-            let compressed_bytes = compressed.as_deref().map_or(&[][..], |b| b.as_ref());
+            let compressed_bytes = compressed.as_deref().map_or(&[][..], |b| b);
 
             for idx in [0, 1, 511, 1023, 1024, num_values - 1] {
                 let mut out = [0u8; 8];

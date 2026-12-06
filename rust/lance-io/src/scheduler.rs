@@ -1976,10 +1976,11 @@ impl FileScheduler {
     pub fn try_submit_request_sync(&self, request: &[Range<u64>]) -> Option<Result<Vec<Bytes>>> {
         // Fast path for a single unsplit range (the common case for point lookups
         // and mini-block chunk reads) with zero intermediate Vec allocations.
-        if request.len() == 1 && self.request_planner.is_none() {
-            if let Some(res) = self.try_submit_single_range_sync(&request[0]) {
-                return Some(res.map(|bytes| vec![bytes]));
-            }
+        if request.len() == 1
+            && self.request_planner.is_none()
+            && let Some(res) = self.try_submit_single_range_sync(&request[0])
+        {
+            return Some(res.map(|bytes| vec![bytes]));
         }
 
         if let Err(error) = validate_buffered_ranges(request) {

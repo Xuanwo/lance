@@ -66,7 +66,7 @@ pub fn validate_leaf_type(encoding: &CompressiveEncoding, ty: &DataType) -> Resu
     Ok(())
 }
 
-pub(crate) trait Word:
+pub trait Word:
     ArrowNativeType + BitPackingUninit + Pod + PrimInt + WrappingAdd + WrappingSub
 {
     fn from_bits(value: u64) -> Self;

@@ -2776,13 +2776,10 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         if self.structural_projection.is_some() {
             return None;
         }
-        let page_meta = match self.page_meta.as_ref() {
-            Some(meta) => meta,
-            None => {
-                return Some(Err(Error::internal(
-                    "Mini-block page was scheduled before its metadata was loaded",
-                )));
-            }
+        let Some(page_meta) = self.page_meta.as_ref() else {
+            return Some(Err(Error::internal(
+                "Mini-block page was scheduled before its metadata was loaded",
+            )));
         };
 
         // Super-fast path for a single-row point lookup on a flat (non-nested) page:

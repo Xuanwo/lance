@@ -590,6 +590,9 @@ impl SingleBatchRanges {
     }
 }
 
+type BoxedBatchStream = Pin<Box<dyn RecordBatchStream>>;
+type BoxedTaskStream = Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>;
+
 /// Extract a validated single row index when `params` is a 1-element `Indices`
 /// request within `read_len` and `batch_size > 0`, bypassing `SingleBatchRanges`.
 #[inline]
@@ -3008,6 +3011,202 @@ impl FileReader {
             .await
     }
 
+    #[inline]
+    fn try_read_stream_sync(
+        &self,
+        plan: &CachedBasePlan,
+        params: &ReadBatchParams,
+        batch_size: u32,
+        filter: &FilterExpression,
+    ) -> Result<Option<Pin<Box<dyn RecordBatchStream>>>> {
+        if !filter.is_noop() || self.core.options.batch_size_bytes.is_some() {
+            return Ok(None);
+        }
+        let (Some(fast_take), Some(ft_plan)) = (&self.core.fast_take, &plan.fast_take_plan) else {
+            return Ok(None);
+        };
+        if let Some(row) = extract_single_row_index(params, plan.read_len, batch_size)?
+            && let Some(sync_res) =
+                fast_take.try_take_single_row_sync(ft_plan, row, self.core.scheduler.as_ref())
+        {
+            let batch = sync_res?;
+            let (batch, stream_schema) = if let Some(output) = &plan.output_schema {
+                (batch.project_by_schema(output)?, output.clone())
+            } else {
+                (batch, plan.arrow_schema.clone())
+            };
+            return Ok(Some(Box::pin(SingleRecordBatchStream {
+                schema: stream_schema,
+                batch: Some(batch),
+            })));
+        }
+        if let Some((ranges, _)) = params_to_single_batch_ranges(params, plan.read_len, batch_size)?
+            && let Some(sync_res) = fast_take.try_take_plan_single_batch_sync(
+                ft_plan,
+                ranges.as_slice(),
+                self.core.scheduler.as_ref(),
+            )
+        {
+            let batch = sync_res?;
+            let (batch, stream_schema) = if let Some(output) = &plan.output_schema {
+                (batch.project_by_schema(output)?, output.clone())
+            } else {
+                (batch, plan.arrow_schema.clone())
+            };
+            return Ok(Some(Box::pin(SingleRecordBatchStream {
+                schema: stream_schema,
+                batch: Some(batch),
+            })));
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn try_read_stream_projected_sync(
+        &self,
+        params: &ReadBatchParams,
+        batch_size: u32,
+        projection: &ReaderProjection,
+        filter: &FilterExpression,
+    ) -> Result<Option<Pin<Box<dyn RecordBatchStream>>>> {
+        if !filter.is_noop() || self.core.options.batch_size_bytes.is_some() {
+            return Ok(None);
+        }
+        let Some(fast_take) = &self.core.fast_take else {
+            return Ok(None);
+        };
+        if let Some(proj_plan) = self.core.try_cached_projected_plan(projection) {
+            if let Some(row) = extract_single_row_index(params, proj_plan.read_len, batch_size)?
+                && let Some(sync_res) = fast_take.try_take_single_row_sync(
+                    &proj_plan.fast_take_plan,
+                    row,
+                    self.core.scheduler.as_ref(),
+                )
+            {
+                let batch = sync_res?;
+                let (batch, stream_schema) = if let Some(output) = &proj_plan.output_schema {
+                    (batch.project_by_schema(output)?, output.clone())
+                } else {
+                    (batch, proj_plan.arrow_schema.clone())
+                };
+                return Ok(Some(Box::pin(SingleRecordBatchStream {
+                    schema: stream_schema,
+                    batch: Some(batch),
+                })));
+            }
+            if let Some((ranges, _)) =
+                params_to_single_batch_ranges(params, proj_plan.read_len, batch_size)?
+                && let Some(sync_res) = fast_take.try_take_plan_single_batch_sync(
+                    &proj_plan.fast_take_plan,
+                    ranges.as_slice(),
+                    self.core.scheduler.as_ref(),
+                )
+            {
+                let batch = sync_res?;
+                let (batch, stream_schema) = if let Some(output) = &proj_plan.output_schema {
+                    (batch.project_by_schema(output)?, output.clone())
+                } else {
+                    (batch, proj_plan.arrow_schema.clone())
+                };
+                return Ok(Some(Box::pin(SingleRecordBatchStream {
+                    schema: stream_schema,
+                    batch: Some(batch),
+                })));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_fast_take_stream_async<'a>(
+        &'a self,
+        ft_plan: &'a Arc<FastTakePlan>,
+        read_len: u64,
+        arrow_schema: &'a Arc<ArrowSchema>,
+        output_schema: &'a Option<Arc<ArrowSchema>>,
+        params: &'a ReadBatchParams,
+        batch_size: u32,
+    ) -> BoxFuture<'a, Result<Option<BoxedBatchStream>>> {
+        Box::pin(async move {
+            let Some(fast_take) = &self.core.fast_take else {
+                return Ok(None);
+            };
+            let Some((ranges, _)) = params_to_single_batch_ranges(params, read_len, batch_size)?
+            else {
+                return Ok(None);
+            };
+            let Some(outcome) = fast_take
+                .try_take_plan_single_batch(
+                    ft_plan,
+                    ranges.as_slice(),
+                    &self.core.scheduler,
+                    &self.core.cache,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let stream_schema = output_schema
+                .clone()
+                .unwrap_or_else(|| arrow_schema.clone());
+            let outcome = apply_output_projection(outcome, output_schema.clone())?;
+            Ok(Some(match outcome {
+                FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
+                    schema: stream_schema,
+                    batch: Some(batch),
+                })
+                    as Pin<Box<dyn RecordBatchStream>>,
+                FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
+                    schema: stream_schema,
+                    fut: Some(fut),
+                })
+                    as Pin<Box<dyn RecordBatchStream>>,
+            }))
+        })
+    }
+
+    fn try_fast_take_tasks_async<'a>(
+        &'a self,
+        ft_plan: &'a Arc<FastTakePlan>,
+        read_len: u64,
+        output_schema: &'a Option<Arc<ArrowSchema>>,
+        params: &'a ReadBatchParams,
+        batch_size: u32,
+    ) -> BoxFuture<'a, Result<Option<BoxedTaskStream>>> {
+        Box::pin(async move {
+            let Some(fast_take) = &self.core.fast_take else {
+                return Ok(None);
+            };
+            let Some((ranges, total_rows)) =
+                params_to_single_batch_ranges(params, read_len, batch_size)?
+            else {
+                return Ok(None);
+            };
+            let Some(outcome) = fast_take
+                .try_take_plan_single_batch(
+                    ft_plan,
+                    ranges.as_slice(),
+                    &self.core.scheduler,
+                    &self.core.cache,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let outcome = apply_output_projection(outcome, output_schema.clone())?;
+            let task_fut = match outcome {
+                FastTakeOutcome::Ready(batch) => futures::future::ready(Ok(batch)).boxed(),
+                FastTakeOutcome::Async(fut) => fut,
+            };
+            Ok(Some(Box::pin(SingleBatchTaskStream {
+                task: Some(ReadBatchTask {
+                    num_rows: total_rows as u32,
+                    task: task_fut,
+                }),
+            })
+                as Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>))
+        })
+    }
+
     pub async fn read_tasks(
         &self,
         params: ReadBatchParams,
@@ -3019,30 +3218,18 @@ impl FileReader {
             let plan = self.core.get_or_init_base_plan(&self.metadata)?;
             if filter.is_noop()
                 && self.core.options.batch_size_bytes.is_none()
-                && let (Some(fast_take), Some(ft_plan)) =
-                    (&self.core.fast_take, &plan.fast_take_plan)
-                && let Some((ranges, total_rows)) =
-                    params_to_single_batch_ranges(&params, plan.read_len, batch_size)?
-                && let Some(outcome) = fast_take
-                    .try_take_plan_single_batch(
+                && let Some(ft_plan) = &plan.fast_take_plan
+                && let Some(tasks) = self
+                    .try_fast_take_tasks_async(
                         ft_plan,
-                        ranges.as_slice(),
-                        &self.core.scheduler,
-                        &self.core.cache,
+                        plan.read_len,
+                        &plan.output_schema,
+                        &params,
+                        batch_size,
                     )
                     .await?
             {
-                let outcome = apply_output_projection(outcome, plan.output_schema.clone())?;
-                let task_fut = match outcome {
-                    FastTakeOutcome::Ready(batch) => futures::future::ready(Ok(batch)).boxed(),
-                    FastTakeOutcome::Async(fut) => fut,
-                };
-                return Ok(Box::pin(SingleBatchTaskStream {
-                    task: Some(ReadBatchTask {
-                        num_rows: total_rows as u32,
-                        task: task_fut,
-                    }),
-                }));
+                return Ok(tasks);
             }
             let prepared = PreparedProjection {
                 column_infos: self.metadata.column_infos.clone(),
@@ -3070,32 +3257,20 @@ impl FileReader {
         let mut projection = projection.unwrap();
         if filter.is_noop()
             && self.core.options.batch_size_bytes.is_none()
-            && let Some(fast_take) = &self.core.fast_take
             && let Some(proj_plan) = self
                 .core
                 .get_or_build_projected_plan(&self.metadata, &projection)?
-            && let Some((ranges, total_rows)) =
-                params_to_single_batch_ranges(&params, proj_plan.read_len, batch_size)?
-            && let Some(outcome) = fast_take
-                .try_take_plan_single_batch(
+            && let Some(tasks) = self
+                .try_fast_take_tasks_async(
                     &proj_plan.fast_take_plan,
-                    ranges.as_slice(),
-                    &self.core.scheduler,
-                    &self.core.cache,
+                    proj_plan.read_len,
+                    &proj_plan.output_schema,
+                    &params,
+                    batch_size,
                 )
                 .await?
         {
-            let outcome = apply_output_projection(outcome, proj_plan.output_schema.clone())?;
-            let task_fut = match outcome {
-                FastTakeOutcome::Ready(batch) => futures::future::ready(Ok(batch)).boxed(),
-                FastTakeOutcome::Async(fut) => fut,
-            };
-            return Ok(Box::pin(SingleBatchTaskStream {
-                task: Some(ReadBatchTask {
-                    num_rows: total_rows as u32,
-                    task: task_fut,
-                }),
-            }));
+            return Ok(tasks);
         }
         let output = projection.expand_blob_descriptors(self.schema())?;
         let (prepared, read_len) = self.prepare(projection).await?;
@@ -3124,65 +3299,31 @@ impl FileReader {
         projection: ReaderProjection,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        if let Some(stream) =
+            self.try_read_stream_projected_sync(&params, batch_size, &projection, &filter)?
+        {
+            return Ok(stream);
+        }
         if filter.is_noop()
             && self.core.options.batch_size_bytes.is_none()
-            && let Some(fast_take) = &self.core.fast_take
-        {
-            if let Some(proj_plan) = self.core.try_cached_projected_plan(&projection)
-                && let Some(row) =
-                    extract_single_row_index(&params, proj_plan.read_len, batch_size)?
-                && let Some(sync_res) = fast_take.try_take_single_row_sync(
-                    &proj_plan.fast_take_plan,
-                    row,
-                    self.core.scheduler.as_ref(),
-                )
-            {
-                let batch = sync_res?;
-                let (batch, stream_schema) = if let Some(output) = &proj_plan.output_schema {
-                    (batch.project_by_schema(output)?, output.clone())
-                } else {
-                    (batch, proj_plan.arrow_schema.clone())
-                };
-                return Ok(Box::pin(SingleRecordBatchStream {
-                    schema: stream_schema,
-                    batch: Some(batch),
-                }));
-            }
-            if let Some(proj_plan) = self
+            && let Some(proj_plan) = self
                 .core
                 .get_or_build_projected_plan(&self.metadata, &projection)?
-                && let Some((ranges, _)) =
-                    params_to_single_batch_ranges(&params, proj_plan.read_len, batch_size)?
-                && let Some(outcome) = fast_take
-                    .try_take_plan_single_batch(
-                        &proj_plan.fast_take_plan,
-                        ranges.as_slice(),
-                        &self.core.scheduler,
-                        &self.core.cache,
-                    )
-                    .await?
-            {
-                let stream_schema = proj_plan
-                    .output_schema
-                    .clone()
-                    .unwrap_or_else(|| proj_plan.arrow_schema.clone());
-                let outcome = apply_output_projection(outcome, proj_plan.output_schema.clone())?;
-                return Ok(match outcome {
-                    FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
-                        schema: stream_schema,
-                        batch: Some(batch),
-                    }),
-                    FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
-                        schema: stream_schema,
-                        fut: Some(fut),
-                    }),
-                });
-            }
+            && let Some(stream) = self
+                .try_fast_take_stream_async(
+                    &proj_plan.fast_take_plan,
+                    proj_plan.read_len,
+                    &proj_plan.arrow_schema,
+                    &proj_plan.output_schema,
+                    &params,
+                    batch_size,
+                )
+                .await?
+        {
+            return Ok(stream);
         }
         let schema = projection.schema.clone();
-        let tasks = self
-            .read_tasks(params, batch_size, Some(projection), filter)
-            .await?;
+        let tasks = Box::pin(self.read_tasks(params, batch_size, Some(projection), filter)).await?;
         Ok(tasks_to_record_batch_stream(schema, tasks, batch_readahead))
     }
 
@@ -3364,58 +3505,30 @@ impl FileReader {
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
         let plan = self.core.get_or_init_base_plan(&self.metadata)?;
+        if let Some(stream) = self.try_read_stream_sync(plan, &params, batch_size, &filter)? {
+            return Ok(stream);
+        }
         if filter.is_noop()
             && self.core.options.batch_size_bytes.is_none()
-            && let (Some(fast_take), Some(ft_plan)) = (&self.core.fast_take, &plan.fast_take_plan)
+            && let Some(ft_plan) = &plan.fast_take_plan
+            && let Some(stream) = self
+                .try_fast_take_stream_async(
+                    ft_plan,
+                    plan.read_len,
+                    &plan.arrow_schema,
+                    &plan.output_schema,
+                    &params,
+                    batch_size,
+                )
+                .await?
         {
-            if let Some(row) = extract_single_row_index(&params, plan.read_len, batch_size)?
-                && let Some(sync_res) =
-                    fast_take.try_take_single_row_sync(ft_plan, row, self.core.scheduler.as_ref())
-            {
-                let batch = sync_res?;
-                let (batch, stream_schema) = if let Some(output) = &plan.output_schema {
-                    (batch.project_by_schema(output)?, output.clone())
-                } else {
-                    (batch, plan.arrow_schema.clone())
-                };
-                return Ok(Box::pin(SingleRecordBatchStream {
-                    schema: stream_schema,
-                    batch: Some(batch),
-                }));
-            }
-            if let Some((ranges, _)) =
-                params_to_single_batch_ranges(&params, plan.read_len, batch_size)?
-                && let Some(outcome) = fast_take
-                    .try_take_plan_single_batch(
-                        ft_plan,
-                        ranges.as_slice(),
-                        &self.core.scheduler,
-                        &self.core.cache,
-                    )
-                    .await?
-            {
-                let stream_schema = plan
-                    .output_schema
-                    .clone()
-                    .unwrap_or_else(|| plan.arrow_schema.clone());
-                let outcome = apply_output_projection(outcome, plan.output_schema.clone())?;
-                return Ok(match outcome {
-                    FastTakeOutcome::Ready(batch) => Box::pin(SingleRecordBatchStream {
-                        schema: stream_schema,
-                        batch: Some(batch),
-                    }),
-                    FastTakeOutcome::Async(fut) => Box::pin(SingleAsyncRecordBatchStream {
-                        schema: stream_schema,
-                        fut: Some(fut),
-                    }),
-                });
-            }
+            return Ok(stream);
         }
         let stream_schema = plan
             .output_schema
             .clone()
             .unwrap_or_else(|| plan.arrow_schema.clone());
-        let tasks = self.read_tasks(params, batch_size, None, filter).await?;
+        let tasks = Box::pin(self.read_tasks(params, batch_size, None, filter)).await?;
         Ok(tasks_to_record_batch_stream_with_arrow_schema(
             stream_schema,
             tasks,

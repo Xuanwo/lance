@@ -2481,14 +2481,14 @@ impl BlockDecompressor for RleDecompressor {
 /// SWAR check for whether `bytes` contains any zero byte (8 bytes per iteration).
 #[inline]
 fn has_zero_u8(bytes: &[u8]) -> bool {
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         if (w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080) != 0 {
             return true;
         }
     }
-    chunks.remainder().contains(&0)
+    remainder.contains(&0)
 }
 
 /// Locate the first run index in `lengths` whose cumulative sum exceeds `target`,
