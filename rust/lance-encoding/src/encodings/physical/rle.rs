@@ -2187,6 +2187,30 @@ impl RleDecompressor {
             )
         })?;
 
+        // Fast path for u8 run lengths (the standard MiniBlock RLE width):
+        // validate non-zero lengths + exact sum in tight auto-vectorized loops,
+        // then jump directly to `sel_start` via 16-byte block sums.
+        if self.run_length_width == RunLengthWidth::U8 && !has_zero_u8(lengths) {
+            let total_sum: usize = lengths.iter().map(|&b| b as usize).sum();
+            if total_sum == expected_value_count {
+                let (mut run_idx, mut logical_pos) = find_u8_run(lengths, sel_start);
+                while run_idx < lengths.len() && logical_pos < sel_end {
+                    let count = lengths[run_idx] as usize;
+                    let run_end = logical_pos + count;
+                    let copy_count = run_end.min(sel_end) - logical_pos.max(sel_start);
+                    let initialized = decoded.len() + copy_count;
+                    decoded.spare_capacity_mut()[..copy_count]
+                        .fill(std::mem::MaybeUninit::new(values[run_idx]));
+                    // SAFETY: capacity was reserved for selected_count, copy_count is bounded
+                    // by the intersection with [sel_start, sel_end), and every slot was filled.
+                    unsafe { decoded.set_len(initialized) };
+                    logical_pos = run_end;
+                    run_idx += 1;
+                }
+                return Ok(LanceBuffer::reinterpret_vec(decoded));
+            }
+        }
+
         let mut logical_pos = 0usize;
         for (value, length_bytes) in values.iter().zip(lengths.chunks_exact(length_size)) {
             let length = self.run_length_width.read_length(length_bytes);
@@ -2245,6 +2269,44 @@ impl MiniBlockDecompressor for RleDecompressor {
         self.decode_data(data, num_values, true)
     }
 
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if buffers.len() != 2
+            || self.run_length_width != RunLengthWidth::U8
+            || !self.values.is_identity()
+            || !self.run_lengths.is_identity()
+            || !self.bits_per_value.is_multiple_of(8)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let width = (self.bits_per_value / 8) as usize;
+        if out.len() != width {
+            return None;
+        }
+        let values_bytes = buffers[0];
+        let lengths = buffers[1];
+        if lengths.is_empty() || values_bytes.len() != lengths.len().checked_mul(width)? {
+            return None;
+        }
+        if has_zero_u8(lengths) {
+            return None;
+        }
+        let total_sum: u64 = lengths.iter().map(|&b| u64::from(b)).sum();
+        if total_sum != num_values {
+            return None;
+        }
+        let (run_idx, _) = find_u8_run(lengths, row_idx as usize);
+        let off = run_idx * width;
+        out.copy_from_slice(&values_bytes[off..off + width]);
+        Some(Ok(()))
+    }
+
     fn decompress_range(
         &self,
         data: Vec<LanceBuffer>,
@@ -2264,7 +2326,7 @@ impl MiniBlockDecompressor for RleDecompressor {
 impl BlockDecompressor for RleDecompressor {
     fn decompress_single_u16(
         &self,
-        data: &LanceBuffer,
+        data: &[u8],
         num_values: u64,
         index: usize,
     ) -> Option<Result<u16>> {
@@ -2281,28 +2343,31 @@ impl BlockDecompressor for RleDecompressor {
                 format!("index {index} out of bounds for {num_values} values"),
             )));
         }
-        let (values_buffer, lengths_buffer) = match parse_rle_block_frame(data) {
-            Ok(parts) => parts,
-            Err(err) => return Some(Err(err)),
-        };
-        let num_runs = lengths_buffer.len();
-        if values_buffer.len() != num_runs * 2 {
+        if data.len() < 8 {
             return None;
         }
-        let target = index as u64;
-        let mut cursor = 0u64;
-        for (run_idx, &len) in lengths_buffer.as_ref().iter().enumerate() {
-            let next = cursor + u64::from(len);
-            if target < next {
-                let bytes = values_buffer.as_ref();
-                let off = run_idx * 2;
-                return Some(Ok(u16::from_le_bytes([bytes[off], bytes[off + 1]])));
-            }
-            cursor = next;
+        let values_size = u64::from_le_bytes(data[..8].try_into().ok()?) as usize;
+        let lengths_start = 8usize.checked_add(values_size)?;
+        if data.len() < lengths_start {
+            return None;
+        }
+        let values_bytes = &data[8..lengths_start];
+        let lengths = &data[lengths_start..];
+        let num_runs = lengths.len();
+        if values_bytes.len() != num_runs * 2 {
+            return None;
+        }
+        let (run_idx, pos) = find_u8_run(lengths, index);
+        if run_idx < num_runs {
+            let off = run_idx * 2;
+            return Some(Ok(u16::from_le_bytes([
+                values_bytes[off],
+                values_bytes[off + 1],
+            ])));
         }
         Some(Err(Error::corrupt_file_named(
             "rle",
-            format!("RLE block ended at {cursor} values before requested index {index}"),
+            format!("RLE block ended at {pos} values before requested index {index}"),
         )))
     }
 
@@ -2331,6 +2396,46 @@ impl BlockDecompressor for RleDecompressor {
 
 /// Split an RLE block-format buffer into its `(values, lengths)` sub-buffers.
 /// Frame: `[values_size: u64-le][values bytes][run-length bytes]`.
+/// SWAR check for whether `bytes` contains any zero byte (8 bytes per iteration).
+#[inline]
+fn has_zero_u8(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        if (w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080) != 0 {
+            return true;
+        }
+    }
+    chunks.remainder().contains(&0)
+}
+
+/// Locate the first run index in `lengths` whose cumulative sum exceeds `target`,
+/// returning `(run_idx, run_start_pos)`. Uses 16-byte block sums to skip ahead
+/// quickly without per-element branches.
+#[inline]
+fn find_u8_run(lengths: &[u8], target: usize) -> (usize, usize) {
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    let n = lengths.len();
+    while idx + 16 <= n {
+        let block_sum: usize = lengths[idx..idx + 16].iter().map(|&b| b as usize).sum();
+        if pos + block_sum > target {
+            break;
+        }
+        pos += block_sum;
+        idx += 16;
+    }
+    while idx < n {
+        let len = lengths[idx] as usize;
+        if pos + len > target {
+            return (idx, pos);
+        }
+        pos += len;
+        idx += 1;
+    }
+    (n, pos)
+}
+
 fn parse_rle_block_frame(data: &LanceBuffer) -> Result<(LanceBuffer, LanceBuffer)> {
     // fetch the values_size
     if data.len() < 8 {

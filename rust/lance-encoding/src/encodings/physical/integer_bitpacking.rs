@@ -620,6 +620,47 @@ impl<'a, T: Word> Chunk<'a, T> {
         output
     }
 
+    fn decode_single(self, index: usize) -> T {
+        match self.frame {
+            Frame::For { base } if self.width == 0 => base,
+            Frame::For { base } => match &self.residuals {
+                Residuals::FastLanes(words) => {
+                    self.fastlanes_residual(words, index).wrapping_add(&base)
+                }
+                Residuals::Consecutive(bytes) => {
+                    consecutive_residuals::<T>(bytes, self.width, index..index + 1)
+                        .next()
+                        .unwrap()
+                        .wrapping_add(&base)
+                }
+            },
+            Frame::Delta {
+                first,
+                reference_delta,
+            } => {
+                let mut value = first.wrapping_add(&T::from_bits(
+                    reference_delta.bits().wrapping_mul(index as u64),
+                ));
+                if self.width > 0 && index > 0 {
+                    match &self.residuals {
+                        Residuals::FastLanes(words) => {
+                            for i in 0..index {
+                                value = value.wrapping_add(&self.fastlanes_residual(words, i));
+                            }
+                        }
+                        Residuals::Consecutive(bytes) => {
+                            for residual in consecutive_residuals::<T>(bytes, self.width, 0..index)
+                            {
+                                value = value.wrapping_add(&residual);
+                            }
+                        }
+                    }
+                }
+                value
+            }
+        }
+    }
+
     fn decode_into(self, selection: Range<usize>, output: &mut Vec<T>) {
         if selection.is_empty() {
             return;
@@ -777,6 +818,47 @@ impl IntegerMiniBlockDecompressor {
 impl MiniBlockDecompressor for IntegerMiniBlockDecompressor {
     fn integer_bitpacking_width(&self) -> Option<u32> {
         Some(self.bits_per_value)
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if buffers.len() != 1
+            || !(1..=ELEMS_PER_CHUNK).contains(&num_values)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let data = buffers[0];
+        let n = num_values as usize;
+        let idx = row_idx as usize;
+        match (self.bits_per_value, out.len()) {
+            (8, 1) => Some((|| {
+                let val = Chunk::<u8>::parse(data, n)?.decode_single(idx);
+                out[0] = val;
+                Ok(())
+            })()),
+            (16, 2) => Some((|| {
+                let val = Chunk::<u16>::parse(data, n)?.decode_single(idx);
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (32, 4) => Some((|| {
+                let val = Chunk::<u32>::parse(data, n)?.decode_single(idx);
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (64, 8) => Some((|| {
+                let val = Chunk::<u64>::parse(data, n)?.decode_single(idx);
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            _ => None,
+        }
     }
 
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {

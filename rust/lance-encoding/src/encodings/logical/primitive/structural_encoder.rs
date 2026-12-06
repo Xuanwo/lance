@@ -500,9 +500,13 @@ impl PrimitiveStructuralEncoder {
         ctx: PrimitiveEncodeContext,
         page: PrimitivePageData,
     ) -> BoxFuture<'static, Result<EncodedPage>> {
+        // Avoid rayon task-spawn and channel wakeup overhead when encoding small
+        // pages (e.g., wide tables with hundreds of tiny columns).
+        const INLINE_ENCODE_BYTE_THRESHOLD: usize = 16 * 1024;
         async move {
             let field_name = ctx.field.name.clone();
-            let attempt = spawn_cpu(move || {
+            let input_bytes: usize = page.arrays.iter().map(|a| a.get_array_memory_size()).sum();
+            let run_encode = move || {
                 let mut page = page;
                 for page_encoding in page_encodings.iter() {
                     match page_encoding.behavior.try_encode_page(&ctx, page)? {
@@ -518,8 +522,12 @@ impl PrimitiveStructuralEncoder {
                 Err(Error::invalid_input_source(
                     format!("No primitive page encoding atom supports field '{field_name}'").into(),
                 ))
-            })
-            .await?;
+            };
+            let attempt = if input_bytes < INLINE_ENCODE_BYTE_THRESHOLD {
+                run_encode()?
+            } else {
+                spawn_cpu(run_encode).await?
+            };
             match attempt {
                 PrimitiveEncodeAttempt::Encoded(page) => Ok(page),
                 PrimitiveEncodeAttempt::FullZip(request) => {

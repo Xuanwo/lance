@@ -289,7 +289,8 @@ impl DecodeMiniBlockTask {
         index: usize,
         defbuf: &mut Option<LevelBuffer>,
     ) -> Result<bool> {
-        let Some(level_res) = def_decompressor.decompress_single_u16(def_bytes, num_levels, index)
+        let Some(level_res) =
+            def_decompressor.decompress_single_u16(def_bytes.as_ref(), num_levels, index)
         else {
             return Ok(false);
         };
@@ -2937,6 +2938,206 @@ impl StructuralPageScheduler for MiniBlockScheduler {
             byte_ranges,
             decode,
         }))
+    }
+
+    fn plan_single_row_flat(&self, row: u64) -> Option<(Range<u64>, u64, u64)> {
+        if self.structural_projection.is_some()
+            || self.rep_decompressor.is_some()
+            || self.num_buffers == 0
+            || self.num_buffers > 2
+        {
+            return None;
+        }
+        let page_meta = self.page_meta.as_ref()?;
+        if !page_meta.chunk_index.is_flat() || page_meta.dictionary.is_some() {
+            return None;
+        }
+        if !matches!(
+            self.def_meaning.as_ref(),
+            [DefinitionInterpretation::AllValidItem] | [DefinitionInterpretation::NullableItem]
+        ) {
+            return None;
+        }
+        let chunk_idx = page_meta.chunk_index.find_chunk(row);
+        let first_row = page_meta.chunk_index.first_row(chunk_idx);
+        let items_in_chunk = page_meta.chunk_index.items_in_chunk(chunk_idx);
+        let offset_in_chunk = row.checked_sub(first_row)?;
+        if offset_in_chunk >= items_in_chunk {
+            return None;
+        }
+        let byte_range = page_meta.chunk_index.byte_range(chunk_idx);
+        Some((byte_range, items_in_chunk, offset_in_chunk))
+    }
+
+    fn decode_single_row_array(
+        &self,
+        chunk_bytes: &[u8],
+        items_in_chunk: u64,
+        offset_in_chunk: u64,
+        data_type: &arrow_schema::DataType,
+    ) -> Option<Result<arrow_array::ArrayRef>> {
+        use arrow_array::{ArrayRef, PrimitiveArray, types};
+        use arrow_buffer::{Buffer, ScalarBuffer};
+        use arrow_schema::DataType;
+
+        let width = match data_type {
+            DataType::Int8 | DataType::UInt8 => 1usize,
+            DataType::Int16 | DataType::UInt16 => 2,
+            DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => 4,
+            DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Date64 => 8,
+            _ => return None,
+        };
+
+        let num_buffers = self.num_buffers as usize;
+        if num_buffers == 0 || num_buffers > 2 {
+            return None;
+        }
+        let has_def = self.def_decompressor.is_some();
+        let size_width = if self.has_large_chunk { 4 } else { 2 };
+        let header_size = 2 + if has_def { 2 } else { 0 } + num_buffers * size_width;
+        if chunk_bytes.len() < header_size {
+            return None;
+        }
+        let mut offset = 0usize;
+        let num_levels = u16::from_le_bytes([chunk_bytes[0], chunk_bytes[1]]);
+        offset += 2;
+        let def_size = if has_def {
+            let s = u16::from_le_bytes([chunk_bytes[offset], chunk_bytes[offset + 1]]) as usize;
+            offset += 2;
+            s
+        } else {
+            0
+        };
+        let mut val_sizes = [0usize; 2];
+        for size in val_sizes.iter_mut().take(num_buffers) {
+            *size = if self.has_large_chunk {
+                let b: [u8; 4] = chunk_bytes[offset..offset + 4].try_into().ok()?;
+                offset += 4;
+                u32::from_le_bytes(b) as usize
+            } else {
+                let b: [u8; 2] = chunk_bytes[offset..offset + 2].try_into().ok()?;
+                offset += 2;
+                u16::from_le_bytes(b) as usize
+            };
+        }
+        offset += pad_bytes::<MINIBLOCK_ALIGNMENT>(offset);
+
+        if let Some(def_decompressor) = &self.def_decompressor {
+            if u64::from(num_levels) != items_in_chunk || offset_in_chunk >= items_in_chunk {
+                return None;
+            }
+            let def_end = offset.checked_add(def_size)?;
+            if def_end > chunk_bytes.len() {
+                return None;
+            }
+            let def_slice = &chunk_bytes[offset..def_end];
+            offset = def_end.checked_add(pad_bytes::<MINIBLOCK_ALIGNMENT>(def_end))?;
+            let level = match def_decompressor.decompress_single_u16(
+                def_slice,
+                u64::from(num_levels),
+                offset_in_chunk as usize,
+            )? {
+                Ok(lvl) => lvl,
+                Err(err) => return Some(Err(err)),
+            };
+            if level > max_visible_level(&self.def_meaning) {
+                let null_arr: ArrayRef = match data_type {
+                    DataType::Int8 => Arc::new(PrimitiveArray::<types::Int8Type>::new_null(1)),
+                    DataType::UInt8 => Arc::new(PrimitiveArray::<types::UInt8Type>::new_null(1)),
+                    DataType::Int16 => Arc::new(PrimitiveArray::<types::Int16Type>::new_null(1)),
+                    DataType::UInt16 => Arc::new(PrimitiveArray::<types::UInt16Type>::new_null(1)),
+                    DataType::Int32 => Arc::new(PrimitiveArray::<types::Int32Type>::new_null(1)),
+                    DataType::UInt32 => Arc::new(PrimitiveArray::<types::UInt32Type>::new_null(1)),
+                    DataType::Float32 => {
+                        Arc::new(PrimitiveArray::<types::Float32Type>::new_null(1))
+                    }
+                    DataType::Date32 => Arc::new(PrimitiveArray::<types::Date32Type>::new_null(1)),
+                    DataType::Int64 => Arc::new(PrimitiveArray::<types::Int64Type>::new_null(1)),
+                    DataType::UInt64 => Arc::new(PrimitiveArray::<types::UInt64Type>::new_null(1)),
+                    DataType::Float64 => {
+                        Arc::new(PrimitiveArray::<types::Float64Type>::new_null(1))
+                    }
+                    DataType::Date64 => Arc::new(PrimitiveArray::<types::Date64Type>::new_null(1)),
+                    _ => return None,
+                };
+                return Some(Ok(null_arr));
+            }
+        }
+
+        let mut val_slices: [&[u8]; 2] = [&[], &[]];
+        for i in 0..num_buffers {
+            let end = offset.checked_add(val_sizes[i])?;
+            if end > chunk_bytes.len() {
+                return None;
+            }
+            val_slices[i] = &chunk_bytes[offset..end];
+            offset = end.checked_add(pad_bytes::<MINIBLOCK_ALIGNMENT>(end))?;
+        }
+
+        let mut raw = [0u8; 8];
+        match self.value_decompressor.decompress_single_fixed(
+            &val_slices[..num_buffers],
+            items_in_chunk,
+            offset_in_chunk,
+            &mut raw[..width],
+        )? {
+            Ok(()) => {}
+            Err(err) => return Some(Err(err)),
+        }
+
+        let buf = Buffer::from_slice_ref(&raw[..width]);
+        let arr: ArrayRef = match data_type {
+            DataType::Int8 => Arc::new(PrimitiveArray::<types::Int8Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::UInt8 => Arc::new(PrimitiveArray::<types::UInt8Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Int16 => Arc::new(PrimitiveArray::<types::Int16Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::UInt16 => Arc::new(PrimitiveArray::<types::UInt16Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Int32 => Arc::new(PrimitiveArray::<types::Int32Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::UInt32 => Arc::new(PrimitiveArray::<types::UInt32Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Float32 => Arc::new(PrimitiveArray::<types::Float32Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Date32 => Arc::new(PrimitiveArray::<types::Date32Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Int64 => Arc::new(PrimitiveArray::<types::Int64Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::UInt64 => Arc::new(PrimitiveArray::<types::UInt64Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Float64 => Arc::new(PrimitiveArray::<types::Float64Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            DataType::Date64 => Arc::new(PrimitiveArray::<types::Date64Type>::new(
+                ScalarBuffer::new(buf, 0, 1),
+                None,
+            )),
+            _ => return None,
+        };
+        Some(Ok(arr))
     }
 
     fn schedule_ranges(

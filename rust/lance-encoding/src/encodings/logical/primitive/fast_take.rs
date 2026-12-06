@@ -43,13 +43,25 @@ use super::field::{
 };
 use super::{PageDataCacheKey, PlannedPageDecode, StructuralPageScheduler};
 
-/// Outcome of [`FastTakeCache::try_take_single_batch`].
+/// Outcome of [`FastTakeCache::try_take_single_batch`] or
+/// [`FastTakeCache::try_take_plan_single_batch`].
 pub enum FastTakeOutcome {
     /// All I/O and decoding completed synchronously on the caller's thread.
     Ready(RecordBatch),
     /// One or more pages required asynchronous I/O (e.g., cold NVMe miss or cloud storage);
     /// the returned future completes with the decoded batch without reconstructing schedulers.
     Async(BoxFuture<'static, Result<RecordBatch>>),
+}
+
+/// Pre-resolved column slice and Arrow batch schema for a fixed projection.
+///
+/// Storing a [`FastTakePlan`] alongside a cached base or projected plan removes
+/// per-call schema eligibility checks, `LogicalType` parsing, and `OnceLock`
+/// lookups from the point-lookup hot path.
+#[derive(Debug)]
+pub struct FastTakePlan {
+    columns: Box<[Arc<CachedPrimitiveColumn>]>,
+    batch_schema: Arc<ArrowSchema>,
 }
 
 #[derive(Debug)]
@@ -94,6 +106,25 @@ impl CachedPrimitiveColumn {
             target_data_type_tag,
             has_sparse_planar,
         })
+    }
+
+    #[inline]
+    fn find_single_row_page(&self, row: u64) -> Option<(usize, u64)> {
+        let len = self.page_row_ends.len();
+        if len == 1 {
+            if row < self.page_row_ends[0] {
+                return Some((0, row));
+            }
+            return None;
+        }
+        let page_idx = self.page_row_ends.partition_point(|&end| end <= row);
+        if page_idx >= len {
+            return None;
+        }
+        let page_start = page_idx
+            .checked_sub(1)
+            .map_or(0, |prev| self.page_row_ends[prev]);
+        Some((page_idx, row - page_start))
     }
 
     fn page_row_range(&self, page_index: usize) -> Range<u64> {
@@ -287,8 +318,6 @@ struct PlannedColumnDecode {
 struct CoalescedBatchPlan {
     columns: Vec<PlannedColumnDecode>,
     sorted_ranges: Vec<Range<u64>>,
-    /// If `Some(order)`, `sorted_ranges[sorted_pos]` corresponds to flat range index `order[sorted_pos]`.
-    /// `None` when the ranges were already sorted by `(start, end)`.
     order: Option<Vec<usize>>,
 }
 
@@ -431,7 +460,7 @@ impl FastTakeCache {
         };
         if let Some(entry) = slot.get() {
             return Ok(entry.as_ref().filter(|col| {
-                col.target_field.data_type() == field.data_type()
+                col.target_field.logical_type == field.logical_type
                     && col.target_field.nullable == field.nullable
             }));
         }
@@ -449,7 +478,7 @@ impl FastTakeCache {
         let _ = slot.set(Some(cached));
         Ok(slot.get().and_then(|entry| {
             entry.as_ref().filter(|col| {
-                col.target_field.data_type() == field.data_type()
+                col.target_field.logical_type == field.logical_type
                     && col.target_field.nullable == field.nullable
             })
         }))
@@ -462,10 +491,33 @@ impl FastTakeCache {
             && target_schema.fields.iter().all(is_direct_primitive_field)
     }
 
+    /// Build a reusable [`FastTakePlan`] for a fixed projection so repeated reads
+    /// bypass eligibility checks, `LogicalType` parsing, and per-column `OnceLock` lookups.
+    pub fn build_plan(
+        &self,
+        column_indices: &[u32],
+        target_schema: &Schema,
+        batch_schema: Arc<ArrowSchema>,
+    ) -> Result<Option<Arc<FastTakePlan>>> {
+        if !Self::is_eligible(target_schema, column_indices) {
+            return Ok(None);
+        }
+        let mut columns = Vec::with_capacity(column_indices.len());
+        for (field, &col_idx) in target_schema.fields.iter().zip(column_indices) {
+            let Some(col) = self.get_or_init_column(col_idx as usize, field)? else {
+                return Ok(None);
+            };
+            columns.push(col.clone());
+        }
+        Ok(Some(Arc::new(FastTakePlan {
+            columns: columns.into_boxed_slice(),
+            batch_schema,
+        })))
+    }
+
     /// Resolve the uniform row count for `target_schema` + `column_indices` from cached
     /// per-column `page_row_ends`, returning `Ok(None)` if any column is ineligible or
-    /// requires the standard `prepare` path (e.g. non-primitive, empty, legacy, sparse
-    /// planar, or mismatched lengths).
+    /// requires the standard `prepare` path.
     pub fn try_resolved_read_len(
         &self,
         column_indices: &[u32],
@@ -494,30 +546,158 @@ impl FastTakeCache {
         Ok(expected)
     }
 
-    /// Purely synchronous single-batch take when all touched columns and pages are
-    /// already cached and all I/O is served synchronously.
-    ///
-    /// Used by blocking readers to avoid acquiring `WAITER_RT` or allocating channels.
-    pub fn try_take_single_batch_sync(
+    /// Ultra-fast zero-boxing single-row path when every column in `plan` has its
+    /// target page already initialized and supports direct single-row primitive decode.
+    fn try_take_single_row_flat_sync(
         &self,
-        column_indices: &[u32],
-        target_schema: &Schema,
-        arrow_schema: &Arc<ArrowSchema>,
+        plan: &FastTakePlan,
+        row: u64,
+        io: &dyn EncodingsIo,
+    ) -> Option<Result<RecordBatch>> {
+        let cols = &plan.columns;
+        if cols.len() == 1 {
+            let col = &cols[0];
+            let (page_idx, local_row) = col.find_single_row_page(row)?;
+            let page_sched = col.pages[page_idx].get()?;
+            let (byte_range, items_in_chunk, offset_in_chunk) =
+                page_sched.plan_single_row_flat(local_row)?;
+            let fetched = match io.try_submit_request_sync(std::slice::from_ref(&byte_range), 0)? {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            let arr = match page_sched.decode_single_row_array(
+                &fetched[0],
+                items_in_chunk,
+                offset_in_chunk,
+                &col.arrow_data_type,
+            )? {
+                Ok(a) => a,
+                Err(err) => {
+                    return Some(Err(with_column_context(
+                        &col.target_field.name,
+                        col.target_field.id,
+                        err,
+                    )));
+                }
+            };
+            return Some(
+                RecordBatch::try_new(plan.batch_schema.clone(), vec![arr]).map_err(Error::from),
+            );
+        }
+
+        // Multi-column 1-row flat path: zero Box<dyn FnOnce>, zero String clones,
+        // zero per-column Vec<Range>/Vec<Bytes>, single coalesced I/O request.
+        let num_cols = cols.len();
+        let mut entries: Vec<(
+            &CachedPrimitiveColumn,
+            &dyn StructuralPageScheduler,
+            u64,
+            u64,
+        )> = Vec::with_capacity(num_cols);
+        let mut ranges: Vec<Range<u64>> = Vec::with_capacity(num_cols);
+        let mut already_sorted = true;
+        let mut prev_start = 0u64;
+        let mut prev_end = 0u64;
+
+        for col in cols.iter() {
+            let (page_idx, local_row) = col.find_single_row_page(row)?;
+            let page_sched = col.pages[page_idx].get()?;
+            let (byte_range, items_in_chunk, offset_in_chunk) =
+                page_sched.plan_single_row_flat(local_row)?;
+            if !ranges.is_empty() && (byte_range.start, byte_range.end) < (prev_start, prev_end) {
+                already_sorted = false;
+            }
+            prev_start = byte_range.start;
+            prev_end = byte_range.end;
+            ranges.push(byte_range);
+            entries.push((
+                col.as_ref(),
+                page_sched.as_ref(),
+                items_in_chunk,
+                offset_in_chunk,
+            ));
+        }
+
+        let arrays = if already_sorted {
+            let fetched = match io.try_submit_request_sync(&ranges, 0)? {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            let mut arrays = Vec::with_capacity(num_cols);
+            for ((col, page_sched, items, offset), buf) in entries.into_iter().zip(fetched.iter()) {
+                let arr = match page_sched.decode_single_row_array(
+                    buf,
+                    items,
+                    offset,
+                    &col.arrow_data_type,
+                )? {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return Some(Err(with_column_context(
+                            &col.target_field.name,
+                            col.target_field.id,
+                            err,
+                        )));
+                    }
+                };
+                arrays.push(arr);
+            }
+            arrays
+        } else {
+            let mut indexed: Vec<(usize, Range<u64>)> = ranges.into_iter().enumerate().collect();
+            indexed.sort_unstable_by_key(|(_, r)| (r.start, r.end));
+            let sorted_ranges: Vec<Range<u64>> = indexed.iter().map(|(_, r)| r.clone()).collect();
+            let fetched = match io.try_submit_request_sync(&sorted_ranges, 0)? {
+                Ok(v) => v,
+                Err(err) => return Some(Err(err)),
+            };
+            let mut arrays: Vec<Option<ArrayRef>> = vec![None; num_cols];
+            for ((orig_idx, _), buf) in indexed.into_iter().zip(fetched.iter()) {
+                let (col, page_sched, items, offset) = entries[orig_idx];
+                let arr = match page_sched.decode_single_row_array(
+                    buf,
+                    items,
+                    offset,
+                    &col.arrow_data_type,
+                )? {
+                    Ok(a) => a,
+                    Err(err) => {
+                        return Some(Err(with_column_context(
+                            &col.target_field.name,
+                            col.target_field.id,
+                            err,
+                        )));
+                    }
+                };
+                arrays[orig_idx] = Some(arr);
+            }
+            arrays.into_iter().map(|a| a.unwrap()).collect::<Vec<_>>()
+        };
+
+        Some(RecordBatch::try_new(plan.batch_schema.clone(), arrays).map_err(Error::from))
+    }
+
+    /// Purely synchronous single-batch take using a pre-resolved [`FastTakePlan`].
+    pub fn try_take_plan_single_batch_sync(
+        &self,
+        plan: &FastTakePlan,
         row_ranges: &[Range<u64>],
         io: &dyn EncodingsIo,
     ) -> Option<Result<RecordBatch>> {
-        if row_ranges.is_empty() || !Self::is_eligible(target_schema, column_indices) {
+        if row_ranges.is_empty() {
             return None;
         }
+        // Zero-allocation single-row flat fast path (1..N columns).
+        if row_ranges.len() == 1 && row_ranges[0].end == row_ranges[0].start + 1 {
+            if let Some(res) = self.try_take_single_row_flat_sync(plan, row_ranges[0].start, io) {
+                return Some(res);
+            }
+        }
 
-        // Ultra-fast single-column, single-range, single-page path: zero Box/Vec overhead.
-        if column_indices.len() == 1 && row_ranges.len() == 1 {
-            let field = &target_schema.fields[0];
-            let col = match self.get_or_init_column(column_indices[0] as usize, field) {
-                Ok(Some(col)) => col,
-                Ok(None) => return None,
-                Err(err) => return Some(Err(err)),
-            };
+        // Single-column, single-range, single-page fallback (e.g., strings / FullZip / multi-row).
+        let cols = &plan.columns;
+        if cols.len() == 1 && row_ranges.len() == 1 {
+            let col = &cols[0];
             let range = &row_ranges[0];
             let page_idx = col.page_row_ends.partition_point(|&end| end <= range.start);
             if page_idx < col.page_row_ends.len() && range.end <= col.page_row_ends[page_idx] {
@@ -526,36 +706,42 @@ impl FastTakeCache {
                     .checked_sub(1)
                     .map_or(0, |prev| col.page_row_ends[prev]);
                 let local = (range.start - page_start)..(range.end - page_start);
-                let decoded = match page_sched
-                    .try_decode_ranges_sync(std::slice::from_ref(&local), io)?
-                {
-                    Ok(d) => d,
-                    Err(err) => return Some(Err(with_column_context(&field.name, field.id, err))),
-                };
+                let decoded =
+                    match page_sched.try_decode_ranges_sync(std::slice::from_ref(&local), io)? {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return Some(Err(with_column_context(
+                                &col.target_field.name,
+                                col.target_field.id,
+                                err,
+                            )));
+                        }
+                    };
                 let array = match decoded_page_to_array(
                     decoded,
                     col.arrow_data_type.clone(),
                     self.validate_on_decode,
                 ) {
                     Ok(a) => a,
-                    Err(err) => return Some(Err(with_column_context(&field.name, field.id, err))),
+                    Err(err) => {
+                        return Some(Err(with_column_context(
+                            &col.target_field.name,
+                            col.target_field.id,
+                            err,
+                        )));
+                    }
                 };
                 return Some(
-                    RecordBatch::try_new(arrow_schema.clone(), vec![array]).map_err(Error::from),
+                    RecordBatch::try_new(plan.batch_schema.clone(), vec![array])
+                        .map_err(Error::from),
                 );
             }
         }
 
-        // Coalesced multi-column / multi-page synchronous path: plan every touched
-        // page across all columns and submit ONE combined I/O request.
+        // General coalesced multi-column / multi-page synchronous path.
         let is_single_range = row_ranges.len() == 1;
-        let mut planned_cols = Vec::with_capacity(column_indices.len());
-        for (field, &col_idx) in target_schema.fields.iter().zip(column_indices) {
-            let col = match self.get_or_init_column(col_idx as usize, field) {
-                Ok(Some(col)) => col,
-                Ok(None) => return None,
-                Err(err) => return Some(Err(err)),
-            };
+        let mut planned_cols = Vec::with_capacity(cols.len());
+        for col in cols.iter() {
             let mut planned_pages = Vec::new();
             if is_single_range {
                 let range = &row_ranges[0];
@@ -570,7 +756,11 @@ impl FastTakeCache {
                         match page_sched.plan_decode_ranges_sync(std::slice::from_ref(&local))? {
                             Ok(p) => p,
                             Err(err) => {
-                                return Some(Err(with_column_context(&field.name, field.id, err)));
+                                return Some(Err(with_column_context(
+                                    &col.target_field.name,
+                                    col.target_field.id,
+                                    err,
+                                )));
                             }
                         };
                     planned_pages.push(plan);
@@ -587,15 +777,19 @@ impl FastTakeCache {
                     let plan = match page_sched.plan_decode_ranges_sync(local_ranges)? {
                         Ok(p) => p,
                         Err(err) => {
-                            return Some(Err(with_column_context(&field.name, field.id, err)));
+                            return Some(Err(with_column_context(
+                                &col.target_field.name,
+                                col.target_field.id,
+                                err,
+                            )));
                         }
                     };
                     planned_pages.push(plan);
                 }
             }
             planned_cols.push(PlannedColumnDecode {
-                field_name: field.name.clone(),
-                field_id: field.id,
+                field_name: col.target_field.name.clone(),
+                field_id: col.target_field.id,
                 data_type: col.arrow_data_type.clone(),
                 pages: planned_pages,
             });
@@ -610,48 +804,51 @@ impl FastTakeCache {
                 Err(err) => return Some(Err(err)),
             }
         };
-        Some(batch_plan.finish(fetched, arrow_schema.clone(), self.validate_on_decode))
+        Some(batch_plan.finish(fetched, plan.batch_schema.clone(), self.validate_on_decode))
     }
 
-    /// Execute a single-batch take using cached per-column/per-page schedulers,
-    /// coalescing all byte ranges across columns and pages into one I/O request.
-    ///
-    /// Returns `Ok(None)` if the schema or column layout is not eligible for the
-    /// fast path, in which case the caller falls back to `schedule_and_decode`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn try_take_single_batch(
+    /// Execute a single-batch take using a pre-resolved [`FastTakePlan`].
+    pub async fn try_take_plan_single_batch(
         &self,
-        column_indices: &[u32],
-        target_schema: &Schema,
-        arrow_schema: &Arc<ArrowSchema>,
+        plan: &FastTakePlan,
         row_ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
         cache: &Arc<LanceCache>,
     ) -> Result<Option<FastTakeOutcome>> {
-        if row_ranges.is_empty() || !Self::is_eligible(target_schema, column_indices) {
+        if row_ranges.is_empty() {
             return Ok(None);
         }
 
-        // Fast synchronous probe first: if all columns and pages are already initialized
-        // and I/O hits memory / page cache, avoid all async machinery completely.
-        if let Some(sync_res) = self.try_take_single_batch_sync(
-            column_indices,
-            target_schema,
-            arrow_schema,
-            row_ranges,
-            io.as_ref(),
-        ) {
+        // Fast synchronous probe first.
+        if let Some(sync_res) = self.try_take_plan_single_batch_sync(plan, row_ranges, io.as_ref())
+        {
             return Ok(Some(FastTakeOutcome::Ready(sync_res?)));
         }
 
-        // Initialize any uncached columns and touched pages, then plan a single
-        // coalesced I/O request covering every touched page across all columns.
+        // Initialize any uncached touched pages, then retry fast single-row sync path
+        // or coalesce across all columns/pages into a single I/O request.
+        let cols = &plan.columns;
         let is_single_range = row_ranges.len() == 1;
-        let mut planned_cols = Vec::with_capacity(column_indices.len());
-        for (field, &col_idx) in target_schema.fields.iter().zip(column_indices) {
-            let Some(col) = self.get_or_init_column(col_idx as usize, field)? else {
-                return Ok(None);
-            };
+        if is_single_range && row_ranges[0].end == row_ranges[0].start + 1 {
+            let row = row_ranges[0].start;
+            let mut all_valid = true;
+            for col in cols.iter() {
+                if let Some((page_idx, _)) = col.find_single_row_page(row) {
+                    col.get_or_init_page(page_idx, io, cache).await?;
+                } else {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if all_valid
+                && let Some(sync_res) = self.try_take_single_row_flat_sync(plan, row, io.as_ref())
+            {
+                return Ok(Some(FastTakeOutcome::Ready(sync_res?)));
+            }
+        }
+
+        let mut planned_cols = Vec::with_capacity(cols.len());
+        for col in cols.iter() {
             let mut planned_pages = Vec::new();
             if is_single_range {
                 let range = &row_ranges[0];
@@ -667,9 +864,9 @@ impl FastTakeCache {
                     else {
                         return Ok(None);
                     };
-                    planned_pages.push(
-                        plan_res.map_err(|err| with_column_context(&field.name, field.id, err))?,
-                    );
+                    planned_pages.push(plan_res.map_err(|err| {
+                        with_column_context(&col.target_field.name, col.target_field.id, err)
+                    })?);
                 }
             }
             if planned_pages.is_empty() {
@@ -680,14 +877,14 @@ impl FastTakeCache {
                     let Some(plan_res) = page_sched.plan_decode_ranges_sync(local_ranges) else {
                         return Ok(None);
                     };
-                    planned_pages.push(
-                        plan_res.map_err(|err| with_column_context(&field.name, field.id, err))?,
-                    );
+                    planned_pages.push(plan_res.map_err(|err| {
+                        with_column_context(&col.target_field.name, col.target_field.id, err)
+                    })?);
                 }
             }
             planned_cols.push(PlannedColumnDecode {
-                field_name: field.name.clone(),
-                field_id: field.id,
+                field_name: col.target_field.name.clone(),
+                field_id: col.target_field.id,
                 data_type: col.arrow_data_type.clone(),
                 pages: planned_pages,
             });
@@ -695,21 +892,25 @@ impl FastTakeCache {
 
         let batch_plan = CoalescedBatchPlan::from_columns(planned_cols);
         if batch_plan.sorted_ranges.is_empty() {
-            let batch =
-                batch_plan.finish(Vec::new(), arrow_schema.clone(), self.validate_on_decode)?;
+            let batch = batch_plan.finish(
+                Vec::new(),
+                plan.batch_schema.clone(),
+                self.validate_on_decode,
+            )?;
             return Ok(Some(FastTakeOutcome::Ready(batch)));
         }
 
-        // Try synchronous coalesced I/O now that all page metadata is initialized.
         if let Some(sync_res) = io.try_submit_request_sync(&batch_plan.sorted_ranges, 0) {
-            let batch =
-                batch_plan.finish(sync_res?, arrow_schema.clone(), self.validate_on_decode)?;
+            let batch = batch_plan.finish(
+                sync_res?,
+                plan.batch_schema.clone(),
+                self.validate_on_decode,
+            )?;
             return Ok(Some(FastTakeOutcome::Ready(batch)));
         }
 
-        // Asynchronous fallback: one single coalesced `submit_request` across all columns/pages.
         let io = io.clone();
-        let arrow_schema = arrow_schema.clone();
+        let arrow_schema = plan.batch_schema.clone();
         let validate_on_decode = self.validate_on_decode;
         let fut = async move {
             let ranges = batch_plan.sorted_ranges.clone();

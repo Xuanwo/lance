@@ -256,7 +256,9 @@ use crate::encodings::logical::fixed_size_list::StructuralFixedSizeListScheduler
 use crate::encodings::logical::list::StructuralListScheduler;
 use crate::encodings::logical::map::StructuralMapScheduler;
 use crate::encodings::logical::primitive::StructuralPrimitiveFieldScheduler;
-pub use crate::encodings::logical::primitive::fast_take::{FastTakeCache, FastTakeOutcome};
+pub use crate::encodings::logical::primitive::fast_take::{
+    FastTakeCache, FastTakeOutcome, FastTakePlan,
+};
 use crate::encodings::logical::r#struct::{StructuralStructDecoder, StructuralStructScheduler};
 use crate::format::metadata;
 use crate::format::pb::{self, column_encoding};

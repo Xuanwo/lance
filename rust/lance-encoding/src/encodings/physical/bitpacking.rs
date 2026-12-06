@@ -940,6 +940,51 @@ impl MiniBlockDecompressor for InlineBitpacking {
         (self.uncompressed_bit_width != 128).then_some(self.uncompressed_bit_width)
     }
 
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if buffers.len() != 1 || num_values == 0 || row_idx >= num_values {
+            return None;
+        }
+        let data = buffers[0];
+        let idx = row_idx as usize;
+        match (self.uncompressed_bit_width, out.len()) {
+            (8, 1) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u8>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 8 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u8::unchecked_unpack_single(width, &words[1..], idx) };
+                out[0] = val;
+                Ok(())
+            })()),
+            (16, 2) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u16>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 16 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u16::unchecked_unpack_single(width, &words[1..], idx) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (32, 4) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u32>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 32 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u32::unchecked_unpack_single(width, &words[1..], idx) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (64, 8) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u64>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 64 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u64::unchecked_unpack_single(width, &words[1..], idx) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            _ => None,
+        }
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let [data] = <[LanceBuffer; 1]>::try_from(data).map_err(|data| {
             Error::invalid_input(format!(
@@ -1944,7 +1989,7 @@ impl BlockDecompressor for OutOfLineBitpacking {
 
     fn decompress_single_u16(
         &self,
-        data: &LanceBuffer,
+        data: &[u8],
         num_values: u64,
         index: usize,
     ) -> Option<Result<u16>> {
@@ -1987,7 +2032,14 @@ impl BlockDecompressor for OutOfLineBitpacking {
             return Some(Ok(0));
         }
         let bit_width = self.compressed_bit_width as usize;
-        let words = data.borrow_to_typed_slice::<u16>();
+        let words: std::borrow::Cow<'_, [u16]> = match bytemuck::try_cast_slice::<u8, u16>(data) {
+            Ok(slice) => std::borrow::Cow::Borrowed(slice),
+            Err(_) => std::borrow::Cow::Owned(
+                data.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect(),
+            ),
+        };
         let words_per_chunk = (ELEMS_PER_CHUNK as usize * bit_width).div_ceil(16);
         let num_whole_chunks = num_values_usize / ELEMS_PER_CHUNK as usize;
         let tail_values = num_values_usize % ELEMS_PER_CHUNK as usize;

@@ -711,7 +711,7 @@ impl ValueDecompressor {
 impl BlockDecompressor for ValueDecompressor {
     fn decompress_single_u16(
         &self,
-        data: &LanceBuffer,
+        data: &[u8],
         num_values: u64,
         index: usize,
     ) -> Option<Result<u16>> {
@@ -725,19 +725,18 @@ impl BlockDecompressor for ValueDecompressor {
             )));
         }
         let byte_start = index * 2;
-        let bytes = data.as_ref();
-        if byte_start + 2 > bytes.len() {
+        if byte_start + 2 > data.len() {
             return Some(Err(Error::corrupt_file_named(
                 "flat",
                 format!(
                     "flat u16 block has {} bytes, cannot read index {index}",
-                    bytes.len()
+                    data.len()
                 ),
             )));
         }
         Some(Ok(u16::from_le_bytes([
-            bytes[byte_start],
-            bytes[byte_start + 1],
+            data[byte_start],
+            data[byte_start + 1],
         ])))
     }
 
@@ -779,6 +778,34 @@ impl MiniBlockDecompressor for ValueDecompressor {
             .iter()
             .filter(|layer| layer.has_validity)
             .count()
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if !self.shape.layers.is_empty()
+            || buffers.len() != 1
+            || !self.bits_per_value.is_multiple_of(8)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let width = (self.bits_per_value / 8) as usize;
+        if out.len() != width {
+            return None;
+        }
+        let bytes = buffers[0];
+        let expected_bytes = (num_values as usize).checked_mul(width)?;
+        if bytes.len() != expected_bytes {
+            return None;
+        }
+        let start = (row_idx as usize) * width;
+        out.copy_from_slice(&bytes[start..start + width]);
+        Some(Ok(()))
     }
 
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {

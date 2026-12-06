@@ -244,6 +244,26 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Zero-allocation plan for a single row on a flat non-nested page.
+    /// Returns `Some((byte_range, items_in_chunk, offset_in_chunk))` when this
+    /// page supports [`Self::decode_single_row_array`].
+    fn plan_single_row_flat(&self, _row: u64) -> Option<(Range<u64>, u64, u64)> {
+        None
+    }
+
+    /// Decode a single row directly into a 1-element Arrow array from raw chunk bytes,
+    /// bypassing `DecodeMiniBlockTask`, `DataBlock`, `RepDefUnraveler`, and `ArrayData`
+    /// validation on the point-lookup hot path.
+    fn decode_single_row_array(
+        &self,
+        _chunk_bytes: &[u8],
+        _items_in_chunk: u64,
+        _offset_in_chunk: u64,
+        _data_type: &arrow_schema::DataType,
+    ) -> Option<Result<arrow_array::ArrayRef>> {
+        None
+    }
+
     fn schedule_ranges(
         &self,
         ranges: &[Range<u64>],
