@@ -179,6 +179,33 @@ impl StructuralFieldScheduler for StructuralFixedSizeListScheduler {
         }
         .boxed()
     }
+
+    fn is_initialized(&self, requested_ranges: Option<&[Range<u64>]>) -> bool {
+        match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => self.child.is_initialized(Some(&child_ranges)),
+            Some(Err(_)) => false,
+            None => self.child.is_initialized(None),
+        }
+    }
+
+    fn initialize_shared<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize_shared(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
 }
 
 #[derive(Debug)]

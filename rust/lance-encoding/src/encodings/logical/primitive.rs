@@ -38,7 +38,6 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
-pub(crate) mod fast_take;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
@@ -53,7 +52,7 @@ pub use all_null::{
     SimpleAllNullPageDecoder, SimpleAllNullScheduler,
 };
 pub use field::{
-    StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
+    PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
     StructuralPrimitiveFieldScheduler,
 };
 pub use fullzip_decode::FullZipScheduler;
@@ -168,14 +167,6 @@ impl PageInitializationBuffers {
     }
 }
 
-/// Byte ranges plus a completion callback produced by
-/// [`StructuralPageScheduler::plan_decode_ranges_sync`], allowing callers to
-/// coalesce I/O across multiple pages and columns into a single request.
-pub(crate) struct PlannedPageDecode {
-    pub(crate) byte_ranges: Vec<Range<u64>>,
-    pub(crate) decode: Box<dyn FnOnce(Vec<Bytes>) -> Result<DecodedPage> + Send>,
-}
-
 /// A trait for figuring out how to schedule the data within
 /// a single page.
 trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
@@ -224,63 +215,6 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
     /// Note: this sharding is for splitting up very large pages into smaller reads to
     /// avoid buffering too much data in memory.  It is not related to the batch size or
     /// compute units in any way.
-    /// Attempt to read and decode `ranges` synchronously into a single [`DecodedPage`]
-    /// without constructing a [`StructuralPageDecoder`] or entering the async I/O queue.
-    ///
-    /// Returns `None` when any I/O is not synchronously available or when this page
-    /// layout does not support direct synchronous decoding.
-    fn try_decode_ranges_sync(
-        &self,
-        _ranges: &[Range<u64>],
-        _io: &dyn EncodingsIo,
-    ) -> Option<Result<DecodedPage>> {
-        None
-    }
-
-    /// Plan the byte ranges required to decode `ranges` and return a callback
-    /// that decodes the page from those exact buffers, enabling cross-page and
-    /// cross-column I/O coalescing.
-    fn plan_decode_ranges_sync(&self, _ranges: &[Range<u64>]) -> Option<Result<PlannedPageDecode>> {
-        None
-    }
-
-    /// Zero-allocation plan for a single row on a flat non-nested page.
-    /// Returns `Some((byte_range, items_in_chunk, offset_in_chunk))` when this
-    /// page supports [`Self::decode_single_row_array`].
-    fn plan_single_row_flat(&self, _row: u64) -> Option<(Range<u64>, u64, u64)> {
-        None
-    }
-
-    /// Decode a single row's raw fixed-width bytes into `out` (length `width`),
-    /// returning `Some(Ok(true))` if valid, `Some(Ok(false))` if null, or `None`
-    /// if this page does not support direct single-row raw decoding.
-    ///
-    /// Allows multi-column callers to pack all column values into one shared
-    /// slab allocation instead of allocating a separate Arrow `Buffer` per column.
-    fn decode_single_row_raw(
-        &self,
-        _chunk_bytes: &[u8],
-        _items_in_chunk: u64,
-        _offset_in_chunk: u64,
-        _width: usize,
-        _out: &mut [u8],
-    ) -> Option<Result<bool>> {
-        None
-    }
-
-    /// Decode a single row directly into a 1-element Arrow array from raw chunk bytes,
-    /// bypassing `DecodeMiniBlockTask`, `DataBlock`, `RepDefUnraveler`, and `ArrayData`
-    /// validation on the point-lookup hot path.
-    fn decode_single_row_array(
-        &self,
-        _chunk_bytes: &[u8],
-        _items_in_chunk: u64,
-        _offset_in_chunk: u64,
-        _data_type: &arrow_schema::DataType,
-    ) -> Option<Result<arrow_array::ArrayRef>> {
-        None
-    }
-
     fn schedule_ranges(
         &self,
         ranges: &[Range<u64>],

@@ -350,7 +350,6 @@ impl ObjectStoreProvider for GcsStoreProvider {
         Ok(ObjectStore {
             // GCS XML multipart completion cannot check a destination generation.
             mutation_backend: None,
-            fast_memory: None,
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

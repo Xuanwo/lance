@@ -381,7 +381,6 @@ impl ObjectStoreProvider for AwsStoreProvider {
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
-            fast_memory: None,
             mutation_backend: update_conditions.then(|| {
                 let kind = if use_opendal {
                     MutationBackend::OpenDalS3

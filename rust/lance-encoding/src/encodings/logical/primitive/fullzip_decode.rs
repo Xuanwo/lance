@@ -37,7 +37,7 @@ use crate::utils::bytepack::ByteUnpacker;
 use super::structure::{StructuralMetadataIo, StructuralProjection};
 use super::{
     CachedPageData, NoCachedPageData, PageInitialization, PageInitializationBuffers, PageLoadTask,
-    PlannedPageDecode, StructuralPageScheduler,
+    StructuralPageScheduler,
 };
 
 mod structure;
@@ -726,126 +726,6 @@ impl StructuralPageScheduler for FullZipScheduler {
             Error::invalid_input_source("Cached full-zip page data has an unexpected type".into())
         })?);
         Ok(())
-    }
-
-    fn try_decode_ranges_sync(
-        &self,
-        ranges: &[Range<u64>],
-        io: &dyn EncodingsIo,
-    ) -> Option<Result<DecodedPage>> {
-        if self.structural_projection.is_some() {
-            return None;
-        }
-        let num_rows: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        let byte_ranges = if let Some(rep_index) = self.rep_index {
-            let cached_state = self.cached_state.as_ref()?;
-            Self::extract_byte_ranges_from_cached(
-                &cached_state.rep_index_buffer,
-                ranges,
-                rep_index.bytes_per_value,
-                self.data_buf_position,
-            )
-        } else {
-            let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
-                return None;
-            };
-            let bits_per_value = decompressor.bits_per_value();
-            if !bits_per_value.is_multiple_of(8) {
-                return Some(Err(Error::invalid_input_source(
-                    format!(
-                        "Full-zip fixed-width values must be byte aligned, got {} bits per value",
-                        bits_per_value
-                    )
-                    .into(),
-                )));
-            }
-            let total_bytes_per_value = bits_per_value / 8 + self.details.bytes_per_word() as u64;
-            ranges
-                .iter()
-                .map(|r| {
-                    let start = self.data_buf_position + r.start * total_bytes_per_value;
-                    let end = self.data_buf_position + r.end * total_bytes_per_value;
-                    start..end
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let raw_bytes = match io.try_submit_request_sync(&byte_ranges, self.priority)? {
-            Ok(bytes) => bytes,
-            Err(err) => return Some(Err(err)),
-        };
-        let data = raw_bytes
-            .into_iter()
-            .map(|b| LanceBuffer::from_bytes(b, 1))
-            .collect();
-        let mut decoder = match Self::create_decoder(
-            self.details.clone(),
-            data,
-            num_rows,
-            self.bits_per_offset,
-        ) {
-            Ok(decoder) => decoder,
-            Err(err) => return Some(Err(err)),
-        };
-        let task = match decoder.drain(num_rows) {
-            Ok(task) => task,
-            Err(err) => return Some(Err(err)),
-        };
-        Some(task.decode())
-    }
-
-    fn plan_decode_ranges_sync(&self, ranges: &[Range<u64>]) -> Option<Result<PlannedPageDecode>> {
-        if self.structural_projection.is_some() {
-            return None;
-        }
-        let num_rows: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-        let byte_ranges = if let Some(rep_index) = self.rep_index {
-            let cached_state = self.cached_state.as_ref()?;
-            Self::extract_byte_ranges_from_cached(
-                &cached_state.rep_index_buffer,
-                ranges,
-                rep_index.bytes_per_value,
-                self.data_buf_position,
-            )
-        } else {
-            let PerValueDecompressor::Fixed(decompressor) = &self.details.value_decompressor else {
-                return None;
-            };
-            let bits_per_value = decompressor.bits_per_value();
-            if !bits_per_value.is_multiple_of(8) {
-                return Some(Err(Error::invalid_input_source(
-                    format!(
-                        "Full-zip fixed-width values must be byte aligned, got {} bits per value",
-                        bits_per_value
-                    )
-                    .into(),
-                )));
-            }
-            let total_bytes_per_value = bits_per_value / 8 + self.details.bytes_per_word() as u64;
-            ranges
-                .iter()
-                .map(|r| {
-                    let start = self.data_buf_position + r.start * total_bytes_per_value;
-                    let end = self.data_buf_position + r.end * total_bytes_per_value;
-                    start..end
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let details = self.details.clone();
-        let bits_per_offset = self.bits_per_offset;
-        let decode = Box::new(move |raw_bytes: Vec<Bytes>| {
-            let data = raw_bytes
-                .into_iter()
-                .map(|b| LanceBuffer::from_bytes(b, 1))
-                .collect();
-            let mut decoder = Self::create_decoder(details, data, num_rows, bits_per_offset)?;
-            decoder.drain(num_rows)?.decode()
-        });
-        Some(Ok(PlannedPageDecode {
-            byte_ranges,
-            decode,
-        }))
     }
 
     fn schedule_ranges(

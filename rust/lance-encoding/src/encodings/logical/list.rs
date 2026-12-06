@@ -129,6 +129,20 @@ impl StructuralFieldScheduler for StructuralListScheduler {
         // rows to items, so forward the ranges unchanged.
         self.child.initialize(requested_ranges, filter, context)
     }
+
+    fn is_initialized(&self, requested_ranges: Option<&[Range<u64>]>) -> bool {
+        self.child.is_initialized(requested_ranges)
+    }
+
+    fn initialize_shared<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.child
+            .initialize_shared(requested_ranges, filter, context)
+    }
 }
 
 /// Scheduling job for list data

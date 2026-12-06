@@ -155,7 +155,6 @@ impl ObjectStoreProvider for FileStoreProvider {
             *DEFAULT_MAX_IOP_SIZE
         };
         Ok(ObjectStore {
-            fast_memory: None,
             mutation_backend: Some((
                 MutationBackend::Local {
                     external_tag_coordination,
@@ -308,7 +307,6 @@ mod tests {
         });
         let inner: Arc<dyn object_store::ObjectStore> = Arc::new(inner);
         ObjectStore {
-            fast_memory: None,
             mutation_backend: Some((
                 MutationBackend::Local {
                     external_tag_coordination: false,

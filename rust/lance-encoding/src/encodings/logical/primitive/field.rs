@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::vec;
 
 use arrow_array::{Array, cast::AsArray, make_array};
@@ -60,7 +60,7 @@ impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
         scheduler: &'a StructuralPrimitiveFieldScheduler,
         ranges: Vec<Range<u64>>,
     ) -> Result<Self> {
-        let mappings = map_ranges_to_pages(&scheduler.page_row_ends, &ranges)?.into_iter();
+        let mappings = map_ranges_to_pages(scheduler.page_row_ends_slice(), &ranges)?.into_iter();
         Ok(Self {
             scheduler,
             mappings,
@@ -73,12 +73,71 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
         let Some(first_mapping) = self.mappings.next() else {
             return Ok(Vec::new());
         };
+        let cur_path = context.current_path();
+
+        // Fast path: when only a single page is touched (the common case for
+        // point takes and single-page reads), schedule directly into
+        // `context.io()` (which is already a `RequestBatch`) without allocating
+        // an extra per-column nested `RequestBatch`.
+        if self.mappings.len() == 0 {
+            let cur_page = self.scheduler.built_page(first_mapping.page_idx)?;
+            trace!(
+                "Scheduling {} rows across {} ranges from page with {} rows (column_index={}, page_index={})",
+                first_mapping
+                    .ranges_in_page
+                    .iter()
+                    .map(|r| r.end - r.start)
+                    .sum::<u64>(),
+                first_mapping.ranges_in_page.len(),
+                cur_page.row_range.end - cur_page.row_range.start,
+                self.scheduler.column_index,
+                cur_page.page_index,
+            );
+            let page_decoders = cur_page
+                .scheduler
+                .schedule_ranges(&first_mapping.ranges_in_page, context.io())?;
+            let mut scan_lines = Vec::with_capacity(page_decoders.len());
+            if page_decoders.len() == 1 {
+                let page_load_task = page_decoders.into_iter().next().unwrap();
+                let page_decoder = page_load_task.decoder_fut;
+                let unloaded_page = async move {
+                    let page_decoder = page_decoder.await?;
+                    Ok(LoadedPageShard {
+                        decoder: page_decoder,
+                        path: cur_path,
+                    })
+                }
+                .boxed();
+                scan_lines.push(ScheduledScanLine {
+                    decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(unloaded_page))],
+                    rows_scheduled: page_load_task.num_rows,
+                });
+            } else {
+                for page_load_task in page_decoders {
+                    let cur_path = cur_path.clone();
+                    let page_decoder = page_load_task.decoder_fut;
+                    let unloaded_page = async move {
+                        let page_decoder = page_decoder.await?;
+                        Ok(LoadedPageShard {
+                            decoder: page_decoder,
+                            path: cur_path,
+                        })
+                    }
+                    .boxed();
+                    scan_lines.push(ScheduledScanLine {
+                        decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(unloaded_page))],
+                        rows_scheduled: page_load_task.num_rows,
+                    });
+                }
+            }
+            return Ok(scan_lines);
+        }
+
         // Pages are scheduled in row order until their reads add up to a
         // batch, then submitted together so the I/O scheduler can coalesce
         // neighbouring pages.
         let batch = Arc::new(RequestBatch::new(context.io().clone()));
         let batch_io: Arc<dyn EncodingsIo> = batch.clone();
-        let cur_path = context.current_path();
         let mut scan_lines = Vec::new();
         let mut mapping = Some(first_mapping);
         while let Some(cur_mapping) = mapping.take() {
@@ -128,10 +187,225 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
 }
 
 #[derive(Debug)]
-pub(super) struct PageInfoAndScheduler {
-    pub(super) page_index: usize,
-    pub(super) row_range: Range<u64>,
-    pub(super) scheduler: Box<dyn StructuralPageScheduler>,
+struct PageInfoAndScheduler {
+    page_index: usize,
+    row_range: Range<u64>,
+    scheduler: Box<dyn StructuralPageScheduler>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PageSchedulerPoolKey {
+    column_index: u32,
+    target_data_type: DataType,
+    list_read_mode: Option<ListReadMode>,
+}
+
+/// Shared, lazily initialized per-page scheduler storage for one column.
+///
+/// Each page slot transitions at most once from empty to fully initialized
+/// (constructed + metadata loaded), enabling lock-free O(1) reads on the hot
+/// path and coalesced single-flight initialization on cold page misses.
+#[derive(Debug)]
+struct SharedColumnPages {
+    page_row_ends: Arc<[u64]>,
+    pages: Box<[OnceLock<Arc<PageInfoAndScheduler>>]>,
+    init_lock: tokio::sync::Mutex<()>,
+    page_source: PageSchedulerSource,
+    column_index: u32,
+    target_data_type_tag: Arc<str>,
+}
+
+impl SharedColumnPages {
+    fn try_new(
+        column_info: Arc<ColumnInfo>,
+        decompressors: Arc<dyn DecompressionStrategy>,
+        cache_repetition_index: bool,
+        target_field: &Field,
+        list_read_mode: Option<ListReadMode>,
+    ) -> Result<Self> {
+        let page_row_ends = StructuralPrimitiveFieldScheduler::page_row_ends(&column_info)?;
+        let num_pages = page_row_ends.len();
+        let mut pages = Vec::with_capacity(num_pages);
+        pages.resize_with(num_pages, OnceLock::new);
+        let mut target_data_type_tag = format!("{:?}", target_field.data_type());
+        if list_read_mode.is_some() {
+            target_data_type_tag.push_str(":structure");
+        }
+        let column_index = column_info.index;
+        Ok(Self {
+            page_row_ends: page_row_ends.into(),
+            pages: pages.into_boxed_slice(),
+            init_lock: tokio::sync::Mutex::new(()),
+            page_source: PageSchedulerSource {
+                column_info,
+                decompressors,
+                cache_repetition_index,
+                target_field: target_field.clone(),
+                list_read_mode,
+            },
+            column_index,
+            target_data_type_tag: target_data_type_tag.into(),
+        })
+    }
+
+    fn page_row_range(&self, page_index: usize) -> Range<u64> {
+        let start = match page_index.checked_sub(1) {
+            Some(previous) => self.page_row_ends[previous],
+            None => 0,
+        };
+        start..self.page_row_ends[page_index]
+    }
+
+    fn built_page(&self, page_index: usize) -> Result<&PageInfoAndScheduler> {
+        self.pages
+            .get(page_index)
+            .and_then(|slot| slot.get())
+            .map(Arc::as_ref)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Page {page_index} of column {} was scheduled but not initialized; the scheduled ranges must be covered by the ranges passed to initialize",
+                    self.column_index
+                ))
+            })
+    }
+
+    fn is_initialized(&self, requested_ranges: Option<&[Range<u64>]>) -> bool {
+        match requested_ranges {
+            None => self.pages.iter().all(|slot| slot.get().is_some()),
+            Some(ranges) => {
+                let mut all_ready = true;
+                let ok = for_each_page_range(&self.page_row_ends, ranges, |page_idx, _| {
+                    if self.pages.get(page_idx).and_then(|s| s.get()).is_none() {
+                        all_ready = false;
+                    }
+                });
+                ok.is_ok() && all_ready
+            }
+        }
+    }
+
+    async fn initialize_pages(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        context: &SchedulerContext,
+    ) -> Result<()> {
+        let page_indices = match requested_ranges {
+            None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
+            Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges)?,
+        };
+        if page_indices
+            .iter()
+            .all(|&idx| self.pages.get(idx).and_then(|s| s.get()).is_some())
+        {
+            return Ok(());
+        }
+
+        let _guard = self.init_lock.lock().await;
+        let missing_indices: Vec<usize> = page_indices
+            .into_iter()
+            .filter(|&idx| self.pages.get(idx).and_then(|s| s.get()).is_none())
+            .collect();
+        if missing_indices.is_empty() {
+            return Ok(());
+        }
+
+        let mut built_pages = Vec::with_capacity(missing_indices.len());
+        for page_index in missing_indices {
+            let page_info = self
+                .page_source
+                .column_info
+                .page_infos
+                .get(page_index)
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Page {page_index} is out of bounds for column {} with {} pages",
+                        self.column_index,
+                        self.page_source.column_info.page_infos.len()
+                    ))
+                })?;
+            built_pages.push(StructuralPrimitiveFieldScheduler::page_info_to_scheduler(
+                page_info,
+                page_index,
+                self.page_row_range(page_index),
+                self.page_source.decompressors.as_ref(),
+                self.page_source.cache_repetition_index,
+                &self.page_source.target_field,
+                self.page_source.list_read_mode,
+            )?);
+        }
+
+        let cache = context.cache().clone();
+        let num_built = built_pages.len();
+        let misses = find_cache_misses_in_slice(
+            &mut built_pages,
+            0..num_built,
+            self.column_index,
+            &self.target_data_type_tag,
+            &cache,
+        )
+        .await?;
+        if !misses.is_empty() {
+            let all_ranges = StructuralPrimitiveFieldScheduler::initialization_ranges(&misses);
+            let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
+            initialize_cache_misses_in_slice(
+                &mut built_pages,
+                misses,
+                buffers,
+                cache,
+                context.io(),
+            )
+            .await?;
+        }
+
+        for page in built_pages {
+            let page_index = page.page_index;
+            let _ = self.pages[page_index].set(Arc::new(page));
+        }
+        Ok(())
+    }
+}
+
+/// File-scoped pool of lazily initialized per-column page schedulers.
+///
+/// Sharing initialized page schedulers across projections and repeated reads on
+/// the same file avoids rebuilding page schedulers and re-fetching page metadata
+/// (chunk indices, dictionaries, repetition indices) on every read.
+#[derive(Debug, Default)]
+pub struct PageSchedulerPool {
+    columns: RwLock<HashMap<PageSchedulerPoolKey, Arc<SharedColumnPages>>>,
+}
+
+impl PageSchedulerPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_try_init(
+        &self,
+        column_info: Arc<ColumnInfo>,
+        decompressors: Arc<dyn DecompressionStrategy>,
+        cache_repetition_index: bool,
+        target_field: &Field,
+        list_read_mode: Option<ListReadMode>,
+    ) -> Result<Arc<SharedColumnPages>> {
+        let key = PageSchedulerPoolKey {
+            column_index: column_info.index,
+            target_data_type: target_field.data_type(),
+            list_read_mode,
+        };
+        if let Some(existing) = self.columns.read().unwrap().get(&key) {
+            return Ok(existing.clone());
+        }
+        let created = Arc::new(SharedColumnPages::try_new(
+            column_info,
+            decompressors,
+            cache_repetition_index,
+            target_field,
+            list_read_mode,
+        )?);
+        let mut guard = self.columns.write().unwrap();
+        Ok(guard.entry(key).or_insert(created).clone())
+    }
 }
 
 /// Everything needed to build a page scheduler from its `PageInfo` on demand.
@@ -160,11 +434,15 @@ pub struct StructuralPrimitiveFieldScheduler {
     page_row_ends: Vec<u64>,
     /// Page schedulers built so far, ordered by `page_index`. After
     /// `initialize` this holds exactly the pages the requested ranges touch,
-    /// or every page when no ranges were given.
+    /// or every page when no ranges were given. Unused when `shared_pages` is
+    /// `Some`.
     page_schedulers: Vec<PageInfoAndScheduler>,
     /// Metadata to build pages that are not in `page_schedulers` yet. `None`
-    /// once every page has been built.
+    /// once every page has been built or when `shared_pages` is `Some`.
     page_source: Option<PageSchedulerSource>,
+    /// Shared lock-free per-page storage when constructed from a
+    /// [`PageSchedulerPool`] for reusable scheduling across reads.
+    shared_pages: Option<Arc<SharedColumnPages>>,
     column_index: u32,
     target_data_type_tag: Arc<str>,
 }
@@ -208,6 +486,7 @@ impl StructuralPrimitiveFieldScheduler {
             page_row_ends,
             page_schedulers,
             page_source: None,
+            shared_pages: None,
             column_index: column_info.index,
             target_data_type_tag: format!("{:?}", target_field.data_type()).into(),
         })
@@ -237,10 +516,40 @@ impl StructuralPrimitiveFieldScheduler {
                 target_field: target_field.clone(),
                 list_read_mode: None,
             }),
+            shared_pages: None,
+        })
+    }
+
+    /// Creates a reusable scheduler backed by a file-scoped [`PageSchedulerPool`].
+    pub(crate) fn try_new_pooled(
+        column_info: Arc<ColumnInfo>,
+        decompressors: Arc<dyn DecompressionStrategy>,
+        cache_repetition_index: bool,
+        target_field: &Field,
+        list_read_mode: Option<ListReadMode>,
+        pool: &PageSchedulerPool,
+    ) -> Result<Self> {
+        let shared = pool.get_or_try_init(
+            column_info,
+            decompressors,
+            cache_repetition_index,
+            target_field,
+            list_read_mode,
+        )?;
+        let column_index = shared.column_index;
+        let target_data_type_tag = shared.target_data_type_tag.clone();
+        Ok(Self {
+            page_row_ends: Vec::new(),
+            page_schedulers: Vec::new(),
+            page_source: None,
+            shared_pages: Some(shared),
+            column_index,
+            target_data_type_tag,
         })
     }
 
     pub(crate) fn with_optional_list_read_mode(mut self, mode: Option<ListReadMode>) -> Self {
+        debug_assert!(self.shared_pages.is_none());
         if let Some(source) = &mut self.page_source {
             source.list_read_mode = mode;
         }
@@ -250,8 +559,15 @@ impl StructuralPrimitiveFieldScheduler {
         self
     }
 
+    fn page_row_ends_slice(&self) -> &[u64] {
+        match &self.shared_pages {
+            Some(shared) => &shared.page_row_ends,
+            None => &self.page_row_ends,
+        }
+    }
+
     /// Exclusive end row of every page of `column_info`, in page order.
-    pub(super) fn page_row_ends(column_info: &ColumnInfo) -> Result<Vec<u64>> {
+    fn page_row_ends(column_info: &ColumnInfo) -> Result<Vec<u64>> {
         let mut page_row_ends = Vec::with_capacity(column_info.page_infos.len());
         let mut row_start = 0_u64;
         for (page_index, page_info) in column_info.page_infos.iter().enumerate() {
@@ -284,6 +600,7 @@ impl StructuralPrimitiveFieldScheduler {
                 .collect(),
             page_schedulers,
             page_source: None,
+            shared_pages: None,
             column_index,
             target_data_type_tag,
         }
@@ -305,6 +622,9 @@ impl StructuralPrimitiveFieldScheduler {
     }
 
     fn built_page(&self, page_index: usize) -> Result<&PageInfoAndScheduler> {
+        if let Some(shared) = &self.shared_pages {
+            return shared.built_page(page_index);
+        }
         let position = self.built_page_position(page_index).ok_or_else(|| {
             Error::internal(format!(
                 "Page {page_index} of column {} was scheduled but not initialized; the scheduled ranges must be covered by the ranges passed to initialize",
@@ -513,7 +833,7 @@ impl StructuralPrimitiveFieldScheduler {
         })
     }
 
-    pub(super) fn page_info_to_scheduler(
+    fn page_info_to_scheduler(
         page_info: &PageInfo,
         page_index: usize,
         row_range: Range<u64>,
@@ -684,7 +1004,7 @@ struct PageCacheMiss {
     initialization: PageInitialization,
 }
 
-pub(super) async fn read_page_initialization_buffers(
+async fn read_page_initialization_buffers(
     io: &Arc<dyn EncodingsIo>,
     all_ranges: Vec<Range<u64>>,
 ) -> Result<Vec<Bytes>> {
@@ -728,7 +1048,7 @@ pub(super) async fn read_page_initialization_buffers(
         .collect()
 }
 
-pub(super) async fn cache_initialized_page(
+async fn cache_initialized_page(
     cache: Arc<LanceCache>,
     cache_key: PageDataCacheKey,
     data: Arc<dyn CachedPageData>,
@@ -745,57 +1065,125 @@ pub(super) async fn cache_initialized_page(
     }
 }
 
-impl StructuralPrimitiveFieldScheduler {
-    /// Checks the built pages at `positions` (ascending indices into
-    /// `page_schedulers`) against the cache and returns those still needing
-    /// initialization I/O.
-    async fn find_cache_misses(
-        &mut self,
-        positions: impl ExactSizeIterator<Item = usize>,
-        cache: &Arc<LanceCache>,
-    ) -> Result<Vec<PageCacheMiss>> {
-        // Serve cache hits in place; the rest are misses we must read.
-        let mut misses = Vec::with_capacity(positions.len());
-        for page_idx in positions {
-            self.page_schedulers[page_idx]
+async fn find_cache_misses_in_slice(
+    page_schedulers: &mut [PageInfoAndScheduler],
+    positions: impl ExactSizeIterator<Item = usize>,
+    column_index: u32,
+    target_data_type_tag: &Arc<str>,
+    cache: &Arc<LanceCache>,
+) -> Result<Vec<PageCacheMiss>> {
+    // Serve cache hits in place; the rest are misses we must read.
+    let mut misses = Vec::with_capacity(positions.len());
+    for page_idx in positions {
+        page_schedulers[page_idx].scheduler.set_cache(cache.clone());
+        let page = &page_schedulers[page_idx];
+        if !page.scheduler.needs_initialization() {
+            continue;
+        }
+        let page_index = u32::try_from(page.page_index).map_err(|_| {
+            Error::invalid_input_source(
+                format!("Page index does not fit u32: {}", page.page_index).into(),
+            )
+        })?;
+        let cache_key = PageDataCacheKey {
+            column_index,
+            page_index,
+            view: page.scheduler.cache_view(),
+            target_data_type_tag: target_data_type_tag.clone(),
+        };
+        if let Some(cached_page) = cache.get_with_key(&cache_key).await {
+            match page_schedulers[page_idx]
                 .scheduler
-                .set_cache(cache.clone());
-            let page = &self.page_schedulers[page_idx];
-            if !page.scheduler.needs_initialization() {
-                continue;
-            }
-            let page_index = u32::try_from(page.page_index).map_err(|_| {
-                Error::invalid_input_source(
-                    format!("Page index does not fit u32: {}", page.page_index).into(),
-                )
-            })?;
-            let cache_key = PageDataCacheKey {
-                column_index: self.column_index,
-                page_index,
-                view: page.scheduler.cache_view(),
-                target_data_type_tag: self.target_data_type_tag.clone(),
-            };
-            if let Some(cached_page) = cache.get_with_key(&cache_key).await {
-                match self.page_schedulers[page_idx]
-                    .scheduler
-                    .try_load(&cached_page.data)
-                {
-                    Ok(()) => continue,
-                    Err(error) => {
-                        debug!("Replacing invalid cached page data for {cache_key:?}: {error}");
-                    }
+                .try_load(&cached_page.data)
+            {
+                Ok(()) => continue,
+                Err(error) => {
+                    debug!("Replacing invalid cached page data for {cache_key:?}: {error}");
                 }
             }
-            let initialization = self.page_schedulers[page_idx].scheduler.init_layout()?;
-            misses.push(PageCacheMiss {
-                page_idx,
-                cache_key,
-                initialization,
-            });
         }
-        Ok(misses)
+        let initialization = page_schedulers[page_idx].scheduler.init_layout()?;
+        misses.push(PageCacheMiss {
+            page_idx,
+            cache_key,
+            initialization,
+        });
+    }
+    Ok(misses)
+}
+
+async fn initialize_cache_misses_in_slice(
+    page_schedulers: &mut [PageInfoAndScheduler],
+    misses: Vec<PageCacheMiss>,
+    buffers: Vec<Bytes>,
+    cache: Arc<LanceCache>,
+    io: &Arc<dyn EncodingsIo>,
+) -> Result<()> {
+    let mut buffers = buffers.into_iter();
+
+    // Initialize each missing page from its slice of the buffers, in file
+    // order. `init_from_buffers` can perform further I/O (e.g. loading blob
+    // descriptions), so run pages concurrently; peel disjoint `&mut` page
+    // borrows off the slice to satisfy the borrow checker without a lookup
+    // table.
+    let mut tail = page_schedulers;
+    let mut next_page = 0;
+    let mut page_inits = FuturesOrdered::new();
+    for miss in misses {
+        let PageCacheMiss {
+            page_idx,
+            cache_key,
+            initialization,
+        } = miss;
+        let relative_idx = page_idx
+            .checked_sub(next_page)
+            .ok_or_else(|| Error::internal("Page initialization indices are not ordered"))?;
+        if relative_idx >= tail.len() {
+            return Err(Error::internal(format!(
+                "Page initialization index {page_idx} is out of bounds"
+            )));
+        }
+        let (_, rest) = tail.split_at_mut(relative_idx);
+        let (page, rest) = rest.split_first_mut().ok_or_else(|| {
+            Error::internal(format!(
+                "Page initialization index {page_idx} is out of bounds"
+            ))
+        })?;
+        tail = rest;
+        next_page = page_idx + 1;
+
+        let count = initialization.num_required_ranges();
+        let page_buffers = buffers.by_ref().take(count).collect::<Vec<_>>();
+        if page_buffers.len() != count {
+            return Err(Error::invalid_input_source(
+                format!(
+                    "Page {page_idx} received {} initialization buffers, expected {count}",
+                    page_buffers.len()
+                )
+                .into(),
+            ));
+        }
+        let page_buffers = initialization.with_buffers(page_buffers)?;
+        let cache = cache.clone();
+        let scheduler = &mut page.scheduler;
+        page_inits.push_back(async move {
+            let cached = scheduler.init_from_buffers(page_buffers, io).await?;
+            scheduler.try_load(&cached)?;
+            cache_initialized_page(cache, cache_key, cached).await;
+            Ok::<(), Error>(())
+        });
+    }
+    if buffers.next().is_some() {
+        return Err(Error::invalid_input_source(
+            "Page initialization returned unassigned buffers".into(),
+        ));
     }
 
+    page_inits.try_collect::<Vec<()>>().await?;
+    Ok(())
+}
+
+impl StructuralPrimitiveFieldScheduler {
     fn initialization_ranges(misses: &[PageCacheMiss]) -> Vec<Range<u64>> {
         let num_ranges = misses
             .iter()
@@ -808,91 +1196,28 @@ impl StructuralPrimitiveFieldScheduler {
         all_ranges
     }
 
-    async fn initialize_cache_misses(
-        &mut self,
-        misses: Vec<PageCacheMiss>,
-        buffers: Vec<Bytes>,
-        cache: Arc<LanceCache>,
-        io: &Arc<dyn EncodingsIo>,
-    ) -> Result<()> {
-        let mut buffers = buffers.into_iter();
-
-        // Initialize each missing page from its slice of the buffers, in file
-        // order. `init_from_buffers` can perform further I/O (e.g. loading blob
-        // descriptions), so run pages concurrently; peel disjoint `&mut` page
-        // borrows off the slice to satisfy the borrow checker without a lookup
-        // table.
-        let mut tail = self.page_schedulers.as_mut_slice();
-        let mut next_page = 0;
-        let mut page_inits = FuturesOrdered::new();
-        for miss in misses {
-            let PageCacheMiss {
-                page_idx,
-                cache_key,
-                initialization,
-            } = miss;
-            let relative_idx = page_idx
-                .checked_sub(next_page)
-                .ok_or_else(|| Error::internal("Page initialization indices are not ordered"))?;
-            if relative_idx >= tail.len() {
-                return Err(Error::internal(format!(
-                    "Page initialization index {page_idx} is out of bounds"
-                )));
-            }
-            let (_, rest) = tail.split_at_mut(relative_idx);
-            let (page, rest) = rest.split_first_mut().ok_or_else(|| {
-                Error::internal(format!(
-                    "Page initialization index {page_idx} is out of bounds"
-                ))
-            })?;
-            tail = rest;
-            next_page = page_idx + 1;
-
-            let count = initialization.num_required_ranges();
-            let page_buffers = buffers.by_ref().take(count).collect::<Vec<_>>();
-            if page_buffers.len() != count {
-                return Err(Error::invalid_input_source(
-                    format!(
-                        "Page {page_idx} received {} initialization buffers, expected {count}",
-                        page_buffers.len()
-                    )
-                    .into(),
-                ));
-            }
-            let page_buffers = initialization.with_buffers(page_buffers)?;
-            let cache = cache.clone();
-            let scheduler = &mut page.scheduler;
-            page_inits.push_back(async move {
-                let cached = scheduler.init_from_buffers(page_buffers, io).await?;
-                scheduler.try_load(&cached)?;
-                cache_initialized_page(cache, cache_key, cached).await;
-                Ok::<(), Error>(())
-            });
-        }
-        if buffers.next().is_some() {
-            return Err(Error::invalid_input_source(
-                "Page initialization returned unassigned buffers".into(),
-            ));
-        }
-
-        page_inits.try_collect::<Vec<()>>().await?;
-        Ok(())
-    }
-
     async fn initialize_pages(
         &mut self,
         requested_ranges: Option<&[Range<u64>]>,
         context: &SchedulerContext,
     ) -> Result<()> {
+        if let Some(shared) = &self.shared_pages {
+            return shared.initialize_pages(requested_ranges, context).await;
+        }
         let cache = context.cache().clone();
         let page_indices = match requested_ranges {
             None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
             Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges)?,
         };
         let positions = self.build_pages(&page_indices)?;
-        let misses = self
-            .find_cache_misses(positions.into_iter(), &cache)
-            .await?;
+        let misses = find_cache_misses_in_slice(
+            &mut self.page_schedulers,
+            positions.into_iter(),
+            self.column_index,
+            &self.target_data_type_tag,
+            &cache,
+        )
+        .await?;
 
         if misses.is_empty() {
             return Ok(());
@@ -902,8 +1227,14 @@ impl StructuralPrimitiveFieldScheduler {
         // ranges coalesce into shared GETs instead of one request per page.
         let all_ranges = Self::initialization_ranges(&misses);
         let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
-        self.initialize_cache_misses(misses, buffers, cache, context.io())
-            .await
+        initialize_cache_misses_in_slice(
+            &mut self.page_schedulers,
+            misses,
+            buffers,
+            cache,
+            context.io(),
+        )
+        .await
     }
 }
 
@@ -915,6 +1246,29 @@ impl StructuralFieldScheduler for StructuralPrimitiveFieldScheduler {
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>> {
         self.initialize_pages(requested_ranges, context).boxed()
+    }
+
+    fn is_initialized(&self, requested_ranges: Option<&[Range<u64>]>) -> bool {
+        match &self.shared_pages {
+            Some(shared) => shared.is_initialized(requested_ranges),
+            None => false,
+        }
+    }
+
+    fn initialize_shared<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        _filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        match &self.shared_pages {
+            Some(shared) => shared.initialize_pages(requested_ranges, context).boxed(),
+            None => futures::future::ready(Err(Error::internal(
+                "initialize_shared called on a non-pooled StructuralPrimitiveFieldScheduler"
+                    .to_string(),
+            )))
+            .boxed(),
+        }
     }
 
     fn schedule_ranges<'a>(
@@ -941,18 +1295,6 @@ pub struct StructuralCompositeDecodeArrayTask {
 }
 
 impl StructuralCompositeDecodeArrayTask {
-    pub(super) fn new(
-        tasks: Vec<Box<dyn DecodePageTask>>,
-        should_validate: bool,
-        data_type: DataType,
-    ) -> Self {
-        Self {
-            tasks,
-            should_validate,
-            data_type,
-        }
-    }
-
     fn variable_offset_width(&self) -> Option<u8> {
         if self.tasks.len() <= 1 {
             return None;
@@ -1143,7 +1485,7 @@ impl StructuralCompositeDecodeArrayTask {
         })
     }
 
-    pub(super) fn restore_validity(
+    fn restore_validity(
         array: Arc<dyn Array>,
         unraveler: &mut CompositeRepDefUnraveler,
     ) -> Result<Arc<dyn Array>> {

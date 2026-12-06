@@ -126,23 +126,6 @@ impl EncodingsIo for LanceEncodingsIo {
         }))
     }
 
-    fn try_submit_single_range_sync(
-        &self,
-        range: std::ops::Range<u64>,
-        _priority: u64,
-    ) -> Option<lance_core::Result<bytes::Bytes>> {
-        if range.start > range.end {
-            return Some(Err(lance_core::Error::invalid_input(format!(
-                "Invalid read range {}..{}: start is after end",
-                range.start, range.end
-            ))));
-        }
-        if range.end - range.start > self.effective_read_chunk_size() {
-            return None;
-        }
-        self.scheduler.try_submit_single_range_sync(&range)
-    }
-
     fn try_submit_request_sync(
         &self,
         ranges: &[std::ops::Range<u64>],
