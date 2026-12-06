@@ -3916,6 +3916,9 @@ struct BatchShared {
 #[derive(Default)]
 struct BatchState {
     reads: Vec<PendingRead>,
+    /// Running sum of bytes across `reads` so `queue()` checks the batch budget
+    /// in O(1) instead of rescanning every previously queued read.
+    queued_bytes: u64,
     /// The group that a guard taken now joins.
     next_group: u64,
     is_scheduling_finished: bool,
@@ -3923,6 +3926,18 @@ struct BatchState {
     is_late_flush_queued: bool,
     /// How many guards of each group are still held.
     open_producers: Vec<(u64, usize)>,
+}
+
+impl BatchState {
+    fn take_reads(&mut self) -> Vec<PendingRead> {
+        self.queued_bytes = 0;
+        std::mem::take(&mut self.reads)
+    }
+
+    fn replace_reads(&mut self, reads: Vec<PendingRead>) {
+        self.queued_bytes = RequestBatch::queued_bytes(&reads);
+        self.reads = reads;
+    }
 }
 
 impl std::fmt::Debug for RequestBatch {
@@ -3965,7 +3980,7 @@ impl RequestBatch {
 
     /// Bytes requested by the reads collected so far.
     pub(crate) fn pending_bytes(&self) -> u64 {
-        Self::queued_bytes(&self.shared.state.lock().unwrap().reads)
+        self.shared.state.lock().unwrap().queued_bytes
     }
 
     /// Ends a scheduling step and submits the collected reads as one request.
@@ -3973,7 +3988,7 @@ impl RequestBatch {
         let reads = {
             let mut state = self.shared.state.lock().unwrap();
             state.next_group += 1;
-            std::mem::take(&mut state.reads)
+            state.take_reads()
         };
         Self::submit_batch(&self.shared.step_io(), reads);
     }
@@ -3984,7 +3999,7 @@ impl RequestBatch {
             let mut state = self.shared.state.lock().unwrap();
             state.is_scheduling_finished = true;
             state.next_group += 1;
-            std::mem::take(&mut state.reads)
+            state.take_reads()
         };
         Self::submit_batch(&self.shared.step_io(), reads);
     }
@@ -4093,14 +4108,13 @@ impl RequestBatch {
         }
         let mut state = self.shared.state.lock().unwrap();
         let is_scheduling_finished = state.is_scheduling_finished;
-        let pending = &mut state.reads;
         // Keep every batch within the budget: a page that shards its reads
         // must not have all its shards collapse into one unbounded read.
         let bytes = ranges.iter().fold(0u64, |total, range| {
             total.saturating_add(range.end.saturating_sub(range.start))
         });
-        if !pending.is_empty()
-            && Self::queued_bytes(pending).saturating_add(bytes) > IO_REQUEST_BATCH_BYTES
+        if !state.reads.is_empty()
+            && state.queued_bytes.saturating_add(bytes) > IO_REQUEST_BATCH_BYTES
         {
             // Until the run finishes, the queued reads belong to its current
             // step, so they go where the step's flush sends them.
@@ -4109,10 +4123,12 @@ impl RequestBatch {
             } else {
                 self.shared.step_io()
             };
-            Self::submit_batch(&io, std::mem::take(pending));
+            let flushed = state.take_reads();
+            Self::submit_batch(&io, flushed);
         }
         let (tx, mut rx) = oneshot::channel();
-        pending.push(PendingRead {
+        state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        state.reads.push(PendingRead {
             ranges,
             priority,
             tx,

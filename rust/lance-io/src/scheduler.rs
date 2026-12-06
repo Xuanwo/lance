@@ -1675,6 +1675,15 @@ fn planned_requests(
     }
 }
 
+/// Maximum size of a single coalesced range served synchronously via
+/// [`FileScheduler::try_submit_request_sync`]. Larger reads (such as
+/// multi-megabyte full-scan pages) stay on the async I/O scheduler so reads
+/// execute concurrently across worker threads and overlap with batch decoding.
+const MAX_SYNC_IOP_BYTES: u64 = 512 * 1024;
+/// Maximum total bytes across all coalesced ranges in a single synchronous
+/// request batch.
+const MAX_SYNC_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
+
 impl FileScheduler {
     /// Forward a completed footer read to the optional scan-scoped observer.
     pub fn observe_file_tail(&self, size: u64, tail: &Bytes) {
@@ -1940,7 +1949,7 @@ impl FileScheduler {
             return Some(Ok(Bytes::new()));
         }
         let len = range.end - range.start;
-        if len > self.max_iop_size.min(isize::MAX as u64) {
+        if len > MAX_SYNC_IOP_BYTES || len > self.max_iop_size.min(isize::MAX as u64) {
             return None;
         }
         let mut observation = ReadObservation::pending(self.extra_stats.as_ref());
@@ -2007,11 +2016,19 @@ impl FileScheduler {
 
         let mut updated_requests = Vec::with_capacity(merged_requests.len());
         let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        let mut planned_total_bytes = 0u64;
         for req in merged_requests {
             if req.is_empty() {
                 updated_requests.push(req);
             } else {
                 let len = req.end - req.start;
+                if len > MAX_SYNC_IOP_BYTES {
+                    return None;
+                }
+                planned_total_bytes = planned_total_bytes.saturating_add(len);
+                if planned_total_bytes > MAX_SYNC_TOTAL_BYTES {
+                    return None;
+                }
                 let num_requests = len.div_ceil(max_iop);
                 let bytes_per_request = len / num_requests;
                 let remainder = len % num_requests;
