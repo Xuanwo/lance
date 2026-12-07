@@ -846,9 +846,18 @@ mod tests {
                 .batch_16_scorer()
                 .is_none()
         );
-        if let Some(score_batch) = score_batch {
+        if can_batch {
             let ids = [7, 1, 4];
-            let distances = score_batch(&ids);
+            let distances = if let Some(score_batch) = score_batch {
+                score_batch(&ids)
+            } else {
+                // Exercise gathering and dot-to-distance conversion even
+                // when production dispatch does not offer a batch scorer.
+                let FlatFloatDistanceCalc::Float16(calc) = &calc else {
+                    unreachable!("expected an FP16 calculator");
+                };
+                calc.dot_distance_batch_16(&ids)
+            };
             for (id, distance) in ids.into_iter().zip(distances) {
                 let expected = 1.0 - id as f32 * dim as f32 / 4096.0;
                 assert_eq!(distance, expected, "distance for row {id}");

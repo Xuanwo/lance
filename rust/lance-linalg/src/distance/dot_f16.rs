@@ -22,11 +22,8 @@
 //! default — the switch exists for A/B measurement and for getting the previous
 //! path back without a rebuild.
 //!
-//! Unlike integer AMX kernels this is floating point: the AMX and fallback paths
-//! are **not** bit-for-bit identical (tile accumulation order rounds
-//! differently), but both accumulate products in f32 and agree to within fp16
-//! precision — a relative error on the order of 1e-4, far below fp16's own
-//! representational error, so recall is unaffected.
+//! Both the AMX and fallback paths accumulate products in f32. Their different
+//! accumulation orders can round differently and reorder nearly tied candidates.
 
 use half::f16;
 

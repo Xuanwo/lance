@@ -1017,14 +1017,16 @@ mod tests {
     #[case::unbounded(None)]
     #[case::bounded(Some(11.0))]
     fn test_beam_search_neighbor_batches(#[case] upper_bound: Option<f32>) {
-        let mut neighbors = vec![vec![]; 23];
-        neighbors[0] = (1..=19).chain([0, 3, 19]).collect();
-        neighbors[3] = vec![1, 20, 20];
+        let mut neighbors = vec![vec![]; 24];
+        neighbors[0] = (1..=19).chain([0, 17, 19]).collect();
+        neighbors[2] = vec![23];
+        neighbors[17] = vec![1, 20, 20];
         neighbors[20] = vec![21, 22];
         let graph = ChainGraph { neighbors };
-        let mut distances = [100.0; 23];
-        distances[..4].copy_from_slice(&[1.0, 10.0, 9.0, 8.0]);
-        distances[20..].copy_from_slice(&[7.0, 6.0, 20.0]);
+        let mut distances = [100.0; 24];
+        distances[..3].copy_from_slice(&[1.0, 10.0, 9.0]);
+        distances[17] = 8.0;
+        distances[20..].copy_from_slice(&[7.0, 6.0, 20.0, 5.0]);
         let dist_calc = CountingDistCalculator {
             distances: &distances,
             computations: Cell::new(0),
@@ -1050,7 +1052,9 @@ mod tests {
             &mut visited_generator.generate(graph.len()),
         );
 
-        // Filling the heap lifts its initial bound and allows the route via node 3.
+        // Filling the heap lifts its initial bound and admits node 17 from
+        // the tail batch. Its route tightens the bound before node 2 is popped,
+        // so the search must never find node 23 via node 2.
         assert_eq!(
             results.iter().map(|node| node.id).collect::<Vec<_>>(),
             [0, 21, 20]
