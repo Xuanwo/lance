@@ -4,28 +4,41 @@
 use std::{borrow::Cow, sync::Arc};
 
 use super::index::FlatMetadata;
-use crate::frag_reuse::FragReuseIndex;
+use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
+use crate::scalar::RowIdRemapper;
 use crate::vector::quantizer::QuantizerStorage;
-use crate::vector::storage::{DistCalculator, VectorStore};
+use crate::vector::storage::{DistCalculator, VectorStore, visit_selected_vectors};
 use crate::vector::utils::do_prefetch;
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
 use arrow::datatypes::{Float16Type, Float64Type, UInt8Type};
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array,
     types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use half::f16;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_linalg::distance::dot_f16::{amx_fp16_available, dot_f16_batch_16};
-use lance_linalg::distance::hamming::hamming;
-use lance_linalg::distance::{Cosine, DistanceType, Dot, L2};
+use lance_linalg::distance::hamming::{hamming, hamming_distance_batch_into};
+use lance_linalg::distance::{Cosine, DistanceType, Dot, L2, Normalize, norm_l2_fsl};
 
 pub const FLAT_COLUMN: &str = "flat";
+
+/// Per-vector L2 norms cached for Cosine distance, so `cosine_with_norms` can
+/// skip recomputing each stored vector's norm per comparison. `None` for other
+/// metrics and for value types without a norm kernel.
+fn cosine_norms_cache(
+    vectors: &FixedSizeListArray,
+    distance_type: DistanceType,
+) -> Option<Arc<Float32Array>> {
+    if distance_type != DistanceType::Cosine {
+        return None;
+    }
+    norm_l2_fsl(vectors).ok().map(Arc::new)
+}
 
 /// All data are stored in memory
 #[derive(Debug, Clone)]
@@ -37,11 +50,17 @@ pub struct FlatFloatStorage {
     // helper fields
     pub(super) row_ids: Arc<UInt64Array>,
     vectors: Arc<FixedSizeListArray>,
+    /// Per-vector L2 norms for Cosine. `None` for other metrics.
+    norms: Option<Arc<Float32Array>>,
 }
 
 impl DeepSizeOf for FlatFloatStorage {
     fn deep_size_of_children(&self, _: &mut lance_core::deepsize::Context) -> usize {
-        self.batch.get_array_memory_size()
+        let mut size = self.batch.get_array_memory_size();
+        if let Some(norms) = &self.norms {
+            size += norms.get_array_memory_size();
+        }
+        size
     }
 }
 
@@ -54,6 +73,17 @@ impl QuantizerStorage for FlatFloatStorage {
         metadata: &Self::Metadata,
         distance_type: DistanceType,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
+    ) -> Result<Self> {
+        let frag_reuse_index = frag_reuse_index
+            .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
+        Self::try_from_batch_with_remapper(batch, metadata, distance_type, frag_reuse_index)
+    }
+
+    fn try_from_batch_with_remapper(
+        batch: RecordBatch,
+        metadata: &Self::Metadata,
+        distance_type: DistanceType,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
         let batch = if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
             frag_reuse_index_ref.remap_row_ids_record_batch(batch, 0)?
@@ -75,12 +105,14 @@ impl QuantizerStorage for FlatFloatStorage {
                 .as_fixed_size_list()
                 .clone(),
         );
+        let norms = cosine_norms_cache(&vectors, distance_type);
         Ok(Self {
             metadata: metadata.clone(),
             batch,
             distance_type,
             row_ids,
             vectors,
+            norms,
         })
     }
 
@@ -111,6 +143,7 @@ impl FlatFloatStorage {
         ])
         .unwrap();
 
+        let norms = cosine_norms_cache(&vectors, distance_type);
         Self {
             metadata: FlatMetadata {
                 dim: vectors.value_length() as usize,
@@ -119,6 +152,7 @@ impl FlatFloatStorage {
             distance_type,
             row_ids,
             vectors,
+            norms,
         }
     }
 
@@ -152,6 +186,7 @@ impl VectorStore for FlatFloatStorage {
                 .as_fixed_size_list()
                 .clone(),
         );
+        storage.norms = cosine_norms_cache(&storage.vectors, storage.distance_type);
         storage.batch = new_batch;
         Ok(storage)
     }
@@ -180,12 +215,18 @@ impl VectorStore for FlatFloatStorage {
         self.row_ids.values().iter()
     }
 
+    fn row_ids_slice(&self) -> Option<&[u64]> {
+        Some(self.row_ids.values().as_ref())
+    }
+
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
-        Self::DistanceCalculator::new(self.vectors.as_ref(), query, self.distance_type)
+        let norms = self.norms.as_ref().map(|n| n.values().as_ref());
+        Self::DistanceCalculator::new(self.vectors.as_ref(), query, self.distance_type, norms)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
-        Self::DistanceCalculator::new_from_id(self.vectors.as_ref(), id, self.distance_type)
+        let norms = self.norms.as_ref().map(|n| n.values().as_ref());
+        Self::DistanceCalculator::new_from_id(self.vectors.as_ref(), id, self.distance_type, norms)
     }
 }
 
@@ -216,6 +257,17 @@ impl QuantizerStorage for FlatBinStorage {
         metadata: &Self::Metadata,
         distance_type: DistanceType,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
+    ) -> Result<Self> {
+        let frag_reuse_index = frag_reuse_index
+            .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
+        Self::try_from_batch_with_remapper(batch, metadata, distance_type, frag_reuse_index)
+    }
+
+    fn try_from_batch_with_remapper(
+        batch: RecordBatch,
+        metadata: &Self::Metadata,
+        distance_type: DistanceType,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     ) -> Result<Self> {
         let batch = if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
             frag_reuse_index_ref.remap_row_ids_record_batch(batch, 0)?
@@ -342,6 +394,10 @@ impl VectorStore for FlatBinStorage {
         self.row_ids.values().iter()
     }
 
+    fn row_ids_slice(&self) -> Option<&[u64]> {
+        Some(self.row_ids.values().as_ref())
+    }
+
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
         Self::DistanceCalculator::new_binary(self.vectors.as_ref(), query, self.distance_type)
     }
@@ -351,16 +407,37 @@ impl VectorStore for FlatBinStorage {
     }
 }
 
+type FlatBatchKernel<T> = fn(&[T], &[T], usize, &mut [f32]);
+
+fn flat_batch_kernel<T: L2 + Cosine + Dot>(metric: DistanceType) -> FlatBatchKernel<T> {
+    match metric {
+        DistanceType::L2 => T::l2_pair_batch_into,
+        DistanceType::Dot => |query, values, dim, out| {
+            T::dot_pair_batch_into(query, values, dim, out);
+            for distance in out {
+                *distance = 1.0 - *distance;
+            }
+        },
+        DistanceType::Cosine => |query, values, dim, out| {
+            for (distance, row) in out.iter_mut().zip(values.chunks_exact(dim)) {
+                *distance = T::cosine(query, row);
+            }
+        },
+        DistanceType::Hamming => unreachable!("Hamming uses a binary calculator"),
+    }
+}
+
 pub struct FlatDistanceCal<'a, T: ArrowPrimitiveType> {
     vectors: &'a [T::Native],
     query: Cow<'a, [T::Native]>,
     dimension: usize,
-    /// Metric this calculator computes. Retained (beyond `distance_fn`) so the
-    /// fp16 `distance_batch_16` override can recognize the `Dot` case that maps
-    /// onto the batched AMX-FP16 tile kernel.
-    distance_type: DistanceType,
+    query_norm: Option<f32>,
+    vector_norms: Option<&'a [f32]>,
     #[allow(clippy::type_complexity)]
     distance_fn: fn(&[T::Native], &[T::Native]) -> f32,
+    batch_kernel: FlatBatchKernel<T::Native>,
+    // Graph construction and repair use stored-vector queries and retain pairwise scores.
+    is_dot_query: bool,
 }
 
 impl<'a, T> FlatDistanceCal<'a, T>
@@ -368,30 +445,67 @@ where
     T: ArrowPrimitiveType,
     T::Native: L2 + Cosine + Dot,
 {
-    fn new(vectors: &'a FixedSizeListArray, query: ArrayRef, distance_type: DistanceType) -> Self {
+    #[allow(deprecated)] // The DistCalculator interface is infallible.
+    fn new(
+        vectors: &'a FixedSizeListArray,
+        query: ArrayRef,
+        distance_type: DistanceType,
+        vector_norms: Option<&'a [f32]>,
+    ) -> Self {
+        debug_assert!(
+            vector_norms.is_none_or(|norms| norms.len() == vectors.len()),
+            "expected one cached norm per vector"
+        );
         // Gained significant performance improvement by using strong typed primitive slice.
         let flat_array = vectors.values().as_primitive::<T>();
         let dimension = vectors.value_length() as usize;
+        let query: Cow<'a, [T::Native]> = Cow::Owned(query.as_primitive::<T>().values().to_vec());
+        // Only cache the query norm alongside the stored norms.
+        let query_norm = (distance_type == DistanceType::Cosine && vector_norms.is_some())
+            .then(|| T::Native::norm_l2(query.as_ref()));
         Self {
             vectors: flat_array.values(),
-            query: Cow::Owned(query.as_primitive::<T>().values().to_vec()),
+            query,
             dimension,
-            distance_type,
+            query_norm,
+            vector_norms,
             distance_fn: distance_type.func(),
+            batch_kernel: flat_batch_kernel(distance_type),
+            is_dot_query: distance_type == DistanceType::Dot,
         }
     }
 
-    fn new_from_id(vectors: &'a FixedSizeListArray, id: u32, distance_type: DistanceType) -> Self {
+    #[allow(deprecated)] // The DistCalculator interface is infallible.
+    fn new_from_id(
+        vectors: &'a FixedSizeListArray,
+        id: u32,
+        distance_type: DistanceType,
+        vector_norms: Option<&'a [f32]>,
+    ) -> Self {
+        debug_assert!(
+            vector_norms.is_none_or(|norms| norms.len() == vectors.len()),
+            "expected one cached norm per vector"
+        );
         let flat_array = vectors.values().as_primitive::<T>();
         let dimension = vectors.value_length() as usize;
         let vectors = flat_array.values();
         let id = id as usize;
+        let query: Cow<'a, [T::Native]> =
+            Cow::Borrowed(&vectors[dimension * id..dimension * (id + 1)]);
+        // The query is stored vector `id`, so reuse its cached norm.
+        let query_norm = match (distance_type, vector_norms) {
+            (DistanceType::Cosine, Some(norms)) => Some(norms[id]),
+            _ => None,
+        };
         Self {
             vectors,
-            query: Cow::Borrowed(&vectors[dimension * id..dimension * (id + 1)]),
+            query,
             dimension,
-            distance_type,
+            query_norm,
+            vector_norms,
             distance_fn: distance_type.func(),
+            batch_kernel: flat_batch_kernel(distance_type),
+            is_dot_query: false,
         }
     }
 }
@@ -410,8 +524,11 @@ impl<'a> FlatDistanceCal<'a, UInt8Type> {
             vectors: flat_array.values(),
             query: Cow::Owned(query.as_primitive::<UInt8Type>().values().to_vec()),
             dimension,
-            distance_type: _distance_type,
+            query_norm: None,
+            vector_norms: None,
             distance_fn: hamming,
+            batch_kernel: hamming_distance_batch_into,
+            is_dot_query: false,
         }
     }
 
@@ -428,8 +545,11 @@ impl<'a> FlatDistanceCal<'a, UInt8Type> {
             vectors,
             query: Cow::Borrowed(&vectors[dimension * id..dimension * (id + 1)]),
             dimension,
-            distance_type: _distance_type,
+            query_norm: None,
+            vector_norms: None,
             distance_fn: hamming,
+            batch_kernel: hamming_distance_batch_into,
+            is_dot_query: false,
         }
     }
 }
@@ -442,57 +562,91 @@ impl<T: ArrowPrimitiveType> FlatDistanceCal<'_, T> {
 }
 
 impl FlatDistanceCal<'_, Float16Type> {
-    /// Whether [`Self::dot_distance_batch_16_amx`] would actually reach the
-    /// AMX-FP16 tile kernel: the metric must be `Dot`, the dimension must cover
-    /// at least one full 32-wide tile pass (below that `dot_f16_batch_16` falls
-    /// back regardless), and AMX-FP16 must be usable in this process.
-    ///
-    /// Single source of truth shared by the `distance_batch_16` override and
-    /// `has_batch_16_kernel`, so the two cannot drift apart and leave HNSW
-    /// buffering neighbors for a fused kernel it would never reach.
-    #[inline]
-    fn has_amx_dot_kernel(&self) -> bool {
-        self.distance_type == DistanceType::Dot && self.dimension >= 32 && amx_fp16_available()
-    }
-
-    /// The `Dot` distances of the query against the first `len` of `ids`, fused
-    /// into a single AMX-FP16 tile pass when the hardware/kernel is available
-    /// (otherwise `len` scalar `f16::dot`s — bit-identical to the per-id
-    /// `distance()` path).
-    ///
-    /// [`dot_f16_batch_16`] returns raw dot products `Σ q·c`; `Dot` distance is
-    /// `1.0 - Σ q·c` (see `lance_linalg`'s `dot_distance`), applied here so the
-    /// result matches [`DistCalculator::distance`] to within fp16 precision.
-    /// Only valid for `DistanceType::Dot`; the enum caller guarantees that.
-    ///
-    /// All 16 candidate slices are still resolved, since `ids` past `len` are
-    /// the caller's padding and therefore valid ids; the kernel reads only the
-    /// first `len` of them.
-    #[inline]
-    fn dot_distance_batch_16_amx(&self, ids: &[u32; 16], dists: &mut [f32; 16], len: usize) {
-        let query: &[f16] = self.query.as_ref();
-        let candidates: [&[f16]; 16] = std::array::from_fn(|i| self.get_vector(ids[i]));
-        let dots = dot_f16_batch_16(query, &candidates, len);
-        for (dist, dot) in dists.iter_mut().zip(dots.iter()).take(len) {
-            *dist = 1.0 - *dot;
+    fn dot_distance_batch_16(&self, ids: &[u32]) -> [f32; 16] {
+        // Unused lanes need a slice of the right length for the shared kernel.
+        // Repeat the first vector without gathering any extra rows from storage.
+        let mut candidates = [self.get_vector(ids[0]); 16];
+        for (slot, &id) in candidates[1..ids.len()].iter_mut().zip(&ids[1..]) {
+            *slot = self.get_vector(id);
         }
+        let mut distances = dot_f16_batch_16(&self.query, &candidates, ids.len());
+        for distance in &mut distances[..ids.len()] {
+            *distance = 1.0 - *distance;
+        }
+        distances
     }
 }
 
-impl<T: ArrowPrimitiveType> DistCalculator for FlatDistanceCal<'_, T> {
+impl<T: ArrowPrimitiveType> DistCalculator for FlatDistanceCal<'_, T>
+where
+    T::Native: Cosine,
+{
     #[inline]
     fn distance(&self, id: u32) -> f32 {
         let query = self.query.as_ref();
         let vector = self.get_vector(id);
-        (self.distance_fn)(query, vector)
+        match (self.query_norm, self.vector_norms) {
+            (Some(x_norm), Some(norms)) => {
+                T::Native::cosine_with_norms(query, x_norm, norms[id as usize], vector)
+            }
+            _ => (self.distance_fn)(query, vector),
+        }
+    }
+
+    fn try_visit_selected_distances(
+        &self,
+        offsets: &[u32],
+        _scratch: &mut Vec<f32>,
+        mut visit: impl FnMut(u32, f32),
+    ) -> bool {
+        if let (Some(query_norm), Some(norms)) = (self.query_norm, self.vector_norms) {
+            for &id in offsets {
+                visit(
+                    id,
+                    T::Native::cosine_with_norms(
+                        &self.query,
+                        query_norm,
+                        norms[id as usize],
+                        self.get_vector(id),
+                    ),
+                );
+            }
+            return true;
+        }
+        visit_selected_vectors(
+            self.vectors,
+            self.dimension,
+            0,
+            offsets,
+            |values, scores| (self.batch_kernel)(&self.query, values, self.dimension, scores),
+            visit,
+        );
+        true
     }
 
     fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
         let query = self.query.as_ref();
-        self.vectors
-            .chunks_exact(self.dimension)
-            .map(|vector| (self.distance_fn)(query, vector))
-            .collect()
+        match (self.query_norm, self.vector_norms) {
+            (Some(x_norm), Some(norms)) => {
+                debug_assert_eq!(
+                    norms.len(),
+                    self.vectors.len() / self.dimension,
+                    "cached norms must cover every vector, otherwise `zip` silently truncates"
+                );
+                self.vectors
+                    .chunks_exact(self.dimension)
+                    .zip(norms)
+                    .map(|(vector, &y_norm)| {
+                        T::Native::cosine_with_norms(query, x_norm, y_norm, vector)
+                    })
+                    .collect()
+            }
+            _ => {
+                let mut scores = vec![0.0; self.vectors.len() / self.dimension];
+                (self.batch_kernel)(query, self.vectors, self.dimension, &mut scores);
+                scores
+            }
+        }
     }
 
     #[inline]
@@ -509,43 +663,59 @@ pub enum FlatFloatDistanceCalc<'a> {
 }
 
 impl<'a> FlatFloatDistanceCalc<'a> {
-    fn new(vectors: &'a FixedSizeListArray, query: ArrayRef, distance_type: DistanceType) -> Self {
+    fn new(
+        vectors: &'a FixedSizeListArray,
+        query: ArrayRef,
+        distance_type: DistanceType,
+        vector_norms: Option<&'a [f32]>,
+    ) -> Self {
         match vectors.value_type() {
             DataType::Float16 => Self::Float16(FlatDistanceCal::<Float16Type>::new(
                 vectors,
                 query,
                 distance_type,
+                vector_norms,
             )),
             DataType::Float32 => Self::Float32(FlatDistanceCal::<Float32Type>::new(
                 vectors,
                 query,
                 distance_type,
+                vector_norms,
             )),
             DataType::Float64 => Self::Float64(FlatDistanceCal::<Float64Type>::new(
                 vectors,
                 query,
                 distance_type,
+                vector_norms,
             )),
             dt => panic!("flat float storage does not support data type {dt}"),
         }
     }
 
-    fn new_from_id(vectors: &'a FixedSizeListArray, id: u32, distance_type: DistanceType) -> Self {
+    fn new_from_id(
+        vectors: &'a FixedSizeListArray,
+        id: u32,
+        distance_type: DistanceType,
+        vector_norms: Option<&'a [f32]>,
+    ) -> Self {
         match vectors.value_type() {
             DataType::Float16 => Self::Float16(FlatDistanceCal::<Float16Type>::new_from_id(
                 vectors,
                 id,
                 distance_type,
+                vector_norms,
             )),
             DataType::Float32 => Self::Float32(FlatDistanceCal::<Float32Type>::new_from_id(
                 vectors,
                 id,
                 distance_type,
+                vector_norms,
             )),
             DataType::Float64 => Self::Float64(FlatDistanceCal::<Float64Type>::new_from_id(
                 vectors,
                 id,
                 distance_type,
+                vector_norms,
             )),
             dt => panic!("flat float storage does not support data type {dt}"),
         }
@@ -553,6 +723,19 @@ impl<'a> FlatFloatDistanceCalc<'a> {
 }
 
 impl DistCalculator for FlatFloatDistanceCalc<'_> {
+    fn batch_16_scorer(&self) -> Option<impl Fn(&[u32]) -> [f32; 16]> {
+        // The shared dot kernel needs at least one full 32-element tile pass.
+        if let Self::Float16(calc) = self
+            && calc.is_dot_query
+            && calc.dimension >= 32
+            && amx_fp16_available()
+        {
+            Some(move |ids: &[u32]| calc.dot_distance_batch_16(ids))
+        } else {
+            None
+        }
+    }
+
     fn distance(&self, id: u32) -> f32 {
         match self {
             Self::Float16(calc) => calc.distance(id),
@@ -569,31 +752,16 @@ impl DistCalculator for FlatFloatDistanceCalc<'_> {
         }
     }
 
-    /// fp16 `Dot` with AMX-FP16 available is the only configuration here backed
-    /// by a fused kernel, so it is the only one that reports `true` — and hence
-    /// the only one for which HNSW buffers neighbors 16 at a time at all.
-    fn has_batch_16_kernel(&self) -> bool {
-        matches!(self, Self::Float16(calc) if calc.has_amx_dot_kernel())
-    }
-
-    /// Fuse the `len` neighbor distances (issued in batches of up to 16 by
-    /// HNSW's `beam_search_loop!`) into one AMX-FP16 tile pass for the fp16
-    /// `Dot` case — the only path with a batched kernel. Every other case (fp16
-    /// L2/Cosine, f32, f64) keeps the trait default of `len` individual
-    /// `distance()` calls, so results there are byte-identical to before. The
-    /// guard matches `has_batch_16_kernel` exactly; it stays here because this
-    /// is a public trait method that external callers may invoke without
-    /// consulting it.
-    fn distance_batch_16(&self, ids: &[u32; 16], dists: &mut [f32; 16], len: usize) {
-        debug_assert!((1..=16).contains(&len), "len ({len}) must be in 1..=16");
-        if let Self::Float16(calc) = self
-            && calc.has_amx_dot_kernel()
-        {
-            calc.dot_distance_batch_16_amx(ids, dists, len);
-            return;
-        }
-        for (dist, &id) in dists.iter_mut().zip(ids.iter()).take(len) {
-            *dist = self.distance(id);
+    fn try_visit_selected_distances(
+        &self,
+        offsets: &[u32],
+        scratch: &mut Vec<f32>,
+        visit: impl FnMut(u32, f32),
+    ) -> bool {
+        match self {
+            Self::Float16(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
+            Self::Float32(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
+            Self::Float64(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
         }
     }
 
@@ -610,9 +778,37 @@ impl DistCalculator for FlatFloatDistanceCalc<'_> {
 mod tests {
     use super::*;
 
-    use arrow_array::{Float16Array, Float64Array};
+    use arrow_array::{Float16Array, Float32Array, Float64Array};
     use half::f16;
     use lance_arrow::FixedSizeListArrayExt;
+    use rstest::rstest;
+
+    #[rstest]
+    fn selected_distances_match_pairs(
+        #[values(DistanceType::L2, DistanceType::Dot, DistanceType::Cosine)] metric: DistanceType,
+    ) {
+        const DIM: usize = 19;
+        let values =
+            Float32Array::from_iter_values((0..300 * DIM).map(|i| (i as f32 * 0.73).cos()));
+        let vectors = FixedSizeListArray::try_new_from_values(values, DIM as i32).unwrap();
+        let storage = FlatFloatStorage::new(vectors, metric);
+        let query = Arc::new(Float32Array::from_iter_values(
+            (0..DIM).map(|i| (i as f32 * 0.37).sin()),
+        ));
+        let calc = storage.dist_calculator(query, 0.0);
+        let mut ids: Vec<_> = (0..160).filter(|id| id % 9 != 0).collect();
+        ids.extend((160..300).rev().step_by(3));
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|&id| (id, calc.distance(id).to_bits()))
+            .collect();
+        let mut actual = Vec::new();
+        assert!(
+            calc.try_visit_selected_distances(&ids, &mut Vec::new(), |id, distance| actual
+                .push((id, distance.to_bits())))
+        );
+        assert_eq!(actual, expected);
+    }
 
     fn make_f16_storage() -> FlatFloatStorage {
         let values = Float16Array::from(vec![
@@ -623,6 +819,41 @@ mod tests {
         ]);
         let vectors = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
         FlatFloatStorage::new(vectors, DistanceType::L2)
+    }
+
+    #[rstest]
+    #[case::dot(DistanceType::Dot, 65, true)]
+    #[case::short_dot(DistanceType::Dot, 31, false)]
+    #[case::l2(DistanceType::L2, 65, false)]
+    #[case::cosine(DistanceType::Cosine, 65, false)]
+    fn test_f16_neighbor_batch_scorer(
+        #[case] metric: DistanceType,
+        #[case] dim: usize,
+        #[case] can_batch: bool,
+    ) {
+        let values = Float16Array::from_iter_values(
+            (0..8 * dim).map(|i| f16::from_f32((i / dim) as f32 / 32.0)),
+        );
+        let vectors = FixedSizeListArray::try_new_from_values(values, dim as i32).unwrap();
+        let storage = FlatFloatStorage::new(vectors, metric);
+        let query = Arc::new(Float16Array::from(vec![f16::from_f32(1.0 / 128.0); dim]));
+        let calc = storage.dist_calculator(query, 0.0);
+        let score_batch = calc.batch_16_scorer();
+        assert_eq!(score_batch.is_some(), can_batch && amx_fp16_available());
+        assert!(
+            storage
+                .dist_calculator_from_id(0)
+                .batch_16_scorer()
+                .is_none()
+        );
+        if let Some(score_batch) = score_batch {
+            let ids = [7, 1, 4];
+            let distances = score_batch(&ids);
+            for (id, distance) in ids.into_iter().zip(distances) {
+                let expected = 1.0 - id as f32 * dim as f32 / 4096.0;
+                assert_eq!(distance, expected, "distance for row {id}");
+            }
+        }
     }
 
     fn make_f64_storage() -> FlatFloatStorage {
@@ -660,155 +891,211 @@ mod tests {
         assert!((distances[1] - 25.0).abs() < 1e-6);
     }
 
-    // --- fp16 Dot batched (AMX-FP16) distance_batch_16 override ---
-
-    use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
-    use rstest::rstest;
-
-    /// Random `n x dim` fp16 vectors plus a random fp16 query. Values in [-1, 1).
-    fn make_random_f16_vectors(n: usize, dim: usize, seed: u64) -> (FixedSizeListArray, ArrayRef) {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let values = Float16Array::from_iter_values(
-            (0..n * dim).map(|_| f16::from_f32(rng.random_range(-1.0f32..1.0))),
-        );
-        let vectors = FixedSizeListArray::try_new_from_values(values, dim as i32).unwrap();
-        let query: ArrayRef = Arc::new(Float16Array::from_iter_values(
-            (0..dim).map(|_| f16::from_f32(rng.random_range(-1.0f32..1.0))),
-        ));
-        (vectors, query)
+    fn make_flat_test_batch(vectors: FixedSizeListArray, first_row_id: u64) -> RecordBatch {
+        let num_rows = vectors.len() as u64;
+        RecordBatch::try_from_iter(vec![
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from_iter_values(
+                    first_row_id..first_row_id + num_rows,
+                )) as ArrayRef,
+            ),
+            (FLAT_COLUMN, Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap()
     }
 
-    /// Random `n x dim` fp16 storage with the given metric, plus a random fp16
-    /// query array. Values in [-1, 1).
-    fn make_random_f16(
-        n: usize,
-        dim: usize,
-        dt: DistanceType,
-        seed: u64,
-    ) -> (FlatFloatStorage, ArrayRef) {
-        let (vectors, query) = make_random_f16_vectors(n, dim, seed);
-        (FlatFloatStorage::new(vectors, dt), query)
-    }
+    /// Assert that the cached-norm Cosine path agrees with the uncached
+    /// `Cosine::cosine` reference for both `distance` and `distance_all`.
+    fn assert_cosine_matches_uncached<T>(vectors: FixedSizeListArray, query: ArrayRef)
+    where
+        T: ArrowPrimitiveType,
+        T::Native: L2 + Cosine + Dot,
+    {
+        let dim = vectors.value_length() as usize;
+        let values = vectors.values().as_primitive::<T>().values().to_vec();
+        let query_values = query.as_primitive::<T>().values().to_vec();
 
-    /// A value no metric here can produce, so a stray write into `dists[len..]`
-    /// shows up as an obviously wrong number rather than a plausible distance.
-    const BATCH_SENTINEL: f32 = -12345.0;
+        let storage = FlatFloatStorage::new(vectors, DistanceType::Cosine);
+        let calc = storage.dist_calculator(query, 0.0);
+        let all = calc.distance_all(storage.len());
+        assert_eq!(all.len(), storage.len());
 
-    /// Assert `distance_batch_16(ids, .., len)` computes exactly lanes
-    /// `[0, len)` and leaves the rest as the caller left them.
-    fn check_partial_batch_16<C: DistCalculator>(calc: &C, ids: &[u32; 16], len: usize, ctx: &str) {
-        let mut dists = [BATCH_SENTINEL; 16];
-        calc.distance_batch_16(ids, &mut dists, len);
-        for (i, &id) in ids.iter().enumerate().take(len) {
-            let single = calc.distance(id);
-            let rel = (dists[i] - single).abs() / (single.abs() + 1e-6);
+        for (id, vector) in values.chunks_exact(dim).enumerate() {
+            let expected = T::Native::cosine(&query_values, vector);
             assert!(
-                rel <= 5e-3 || (dists[i] - single).abs() <= 1e-3,
-                "{ctx} len={len} lane {i}: batch {} vs single {single}",
-                dists[i]
+                (all[id] - expected).abs() < 1e-5,
+                "distance_all[{id}]: {} vs uncached {expected}",
+                all[id]
             );
-        }
-        for (i, &d) in dists.iter().enumerate().skip(len) {
-            assert_eq!(
-                d.to_bits(),
-                BATCH_SENTINEL.to_bits(),
-                "{ctx} len={len}: lane {i} must be untouched, got {d}"
+            assert!(
+                (calc.distance(id as u32) - expected).abs() < 1e-5,
+                "distance({id}): {} vs uncached {expected}",
+                calc.distance(id as u32)
             );
         }
     }
 
-    /// A partial batch must score exactly its live lanes and write nothing else.
-    ///
-    /// Every other `distance_batch_16` test here passes 16, which cannot tell
-    /// `len` being honored from `len` being ignored. A regression that dropped
-    /// the `.take(len)` and clobbered the caller's `dists[len..]` is what the
-    /// sentinel catches; one where `len` was ignored outright is what comparing
-    /// the live lanes against per-id `distance()` catches.
-    ///
-    /// Covers both arms of the fp16 override — `Dot` reaches the batched
-    /// AMX-FP16 kernel on a host that has it, `L2` falls through to per-id calls
-    /// — and `FlatDistanceCal`, which does not override the method at all and so
-    /// exercises the `DistCalculator::distance_batch_16` default.
+    #[test]
+    fn test_cosine_cached_norms_match_uncached_cosine() {
+        // Caching the stored vectors' norms must not change the distances that
+        // `Cosine::cosine` would compute inline, for any supported value type.
+        let f32_vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            4,
+        )
+        .unwrap();
+        assert_cosine_matches_uncached::<Float32Type>(
+            f32_vectors,
+            Arc::new(Float32Array::from(vec![0.5, 0.5, 0.5, 0.5])),
+        );
+
+        let f16_values: Vec<f16> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+            .iter()
+            .map(|&v| f16::from_f32(v))
+            .collect();
+        let f16_vectors =
+            FixedSizeListArray::try_new_from_values(Float16Array::from(f16_values), 4).unwrap();
+        assert_cosine_matches_uncached::<Float16Type>(
+            f16_vectors,
+            Arc::new(Float16Array::from(vec![f16::from_f32(0.5); 4])),
+        );
+
+        let f64_vectors = FixedSizeListArray::try_new_from_values(
+            Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            4,
+        )
+        .unwrap();
+        assert_cosine_matches_uncached::<Float64Type>(
+            f64_vectors,
+            Arc::new(Float64Array::from(vec![0.5, 0.5, 0.5, 0.5])),
+        );
+    }
+
     #[rstest]
-    #[case::dot(DistanceType::Dot)]
-    #[case::l2(DistanceType::L2)]
-    fn test_distance_batch_16_partial_len(#[case] dt: DistanceType) {
-        let dim = 128;
-        let (vectors, query) = make_random_f16_vectors(64, dim, 0xBA7C);
-        let storage = FlatFloatStorage::new(vectors.clone(), dt);
-        let enum_calc = storage.dist_calculator(query.clone(), 0.0);
-        let default_calc = FlatDistanceCal::<Float16Type>::new(&vectors, query, dt);
+    #[case::l2(DistanceType::L2, false)]
+    #[case::dot(DistanceType::Dot, false)]
+    #[case::cosine(DistanceType::Cosine, true)]
+    fn test_norms_cached_only_for_cosine(
+        #[case] distance_type: DistanceType,
+        #[case] expect_norms: bool,
+    ) {
+        let values = Float32Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let vectors = FixedSizeListArray::try_new_from_values(values, 4).unwrap();
+        let batch = make_flat_test_batch(vectors.clone(), 0);
+        let metadata = FlatMetadata { dim: 4 };
 
-        let ids: [u32; 16] = std::array::from_fn(|i| (i as u32 * 3 + 5) % 64);
-        for len in 1..=16 {
-            check_partial_batch_16(&enum_calc, &ids, len, "FlatFloatDistanceCalc");
-            check_partial_batch_16(&default_calc, &ids, len, "trait default");
-        }
+        let loaded =
+            FlatFloatStorage::try_from_batch(batch, &metadata, distance_type, None).unwrap();
+        assert_eq!(loaded.distance_type(), distance_type);
+        assert_eq!(loaded.norms.is_some(), expect_norms);
+
+        // `new` is on the build path (see `HnswBuilder::build`) and must agree.
+        let built = FlatFloatStorage::new(vectors, distance_type);
+        assert_eq!(built.norms.is_some(), expect_norms);
     }
 
-    /// The fp16 `Dot` `distance_batch_16` override (AMX-FP16 when active) must
-    /// agree with 16 individual `distance()` calls. This is floating point, so
-    /// the bar is a relative tolerance, not bit-exactness: the tile kernel sums
-    /// f32-widened products in a different order than the per-id `f16::dot`.
-    /// 5e-3 relative is ~an order below fp16's own representational error; the
-    /// observed gap is ~1e-4. Dims include non-multiples of 32 (tail path).
     #[test]
-    fn test_distance_batch_16_f16_dot_matches_single() {
-        for dim in [32usize, 47, 64, 100, 128, 200, 768, 1536] {
-            let (storage, query) = make_random_f16(64, dim, DistanceType::Dot, 0xF16 + dim as u64);
-            let calc = storage.dist_calculator(query, 0.0);
-            let ids: [u32; 16] = std::array::from_fn(|i| i as u32 + 7);
+    fn test_append_batch_recomputes_norms() {
+        // A stale norms cache would silently truncate `distance_all` via `zip`,
+        // so appending must extend it to cover the new rows.
+        let head = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]),
+            4,
+        )
+        .unwrap();
+        let storage = FlatFloatStorage::new(head, DistanceType::Cosine);
+        assert_eq!(storage.norms.as_ref().unwrap().len(), 1);
 
-            let mut batch = [0f32; 16];
-            calc.distance_batch_16(&ids, &mut batch, 16);
+        let tail = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]),
+            4,
+        )
+        .unwrap();
+        let appended = storage
+            .append_batch(make_flat_test_batch(tail, 1), FLAT_COLUMN)
+            .unwrap();
 
-            for (i, &id) in ids.iter().enumerate() {
-                let single = calc.distance(id);
-                let rel = (batch[i] - single).abs() / (single.abs() + 1e-6);
-                assert!(
-                    rel <= 5e-3 || (batch[i] - single).abs() <= 1e-3,
-                    "dim={dim} id={id}: batch {} vs single {} (rel {rel})",
-                    batch[i],
-                    single
-                );
-            }
+        assert_eq!(appended.len(), 3);
+        let norms = appended.norms.as_ref().expect("norms kept after append");
+        assert_eq!(norms.len(), 3);
+        for (id, expected) in [
+            (0, 30.0f32.sqrt()),
+            (1, 174.0f32.sqrt()),
+            (2, 446.0f32.sqrt()),
+        ] {
+            assert!(
+                (norms.value(id) - expected).abs() < 1e-4,
+                "norms[{id}]: {} vs {expected}",
+                norms.value(id)
+            );
         }
+
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![0.5, 0.5, 0.5, 0.5]));
+        assert_eq!(
+            appended.dist_calculator(query, 0.0).distance_all(3).len(),
+            3
+        );
     }
 
-    /// On an AMX-FP16 host (env not force-disabling), prove the accelerated tile
-    /// path is actually the one the fp16 Dot override selected, not a silent
-    /// fallback. `amx_fp16_available()` is a runtime probe (the compile-time
-    /// `kernel_support` cfg is only set for the `lance-linalg` crate, so it can't
-    /// be used to gate here). Reaching the end without SIGILL also proves the
-    /// tile instructions executed safely.
     #[test]
-    fn test_distance_batch_16_f16_amx_active() {
-        if !lance_linalg::distance::dot_f16::amx_fp16_available() {
-            return; // This CI host may not expose AMX-FP16.
-        }
-        let (storage, query) = make_random_f16(64, 128, DistanceType::Dot, 42);
-        let calc = storage.dist_calculator(query, 0.0);
-        let ids: [u32; 16] = std::array::from_fn(|i| i as u32);
-        let mut batch = [0f32; 16];
-        calc.distance_batch_16(&ids, &mut batch, 16);
-        for (i, &id) in ids.iter().enumerate() {
-            let single = calc.distance(id);
-            assert!((batch[i] - single).abs() <= 1e-2, "id={id}");
-        }
+    fn test_dist_calculator_from_id_reuses_cached_norms() {
+        // HNSW builds graphs through `dist_calculator_from_id`; the query is a
+        // stored vector, so its norm comes from the cache instead of `norm_l2`.
+        let values = Float32Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let vectors = FixedSizeListArray::try_new_from_values(values, 4).unwrap();
+        let storage = FlatFloatStorage::new(vectors, DistanceType::Cosine);
+
+        let calc = storage.dist_calculator_from_id(1);
+        // Self-distance of a vector against itself is ~0 under cosine.
+        assert!(calc.distance(1).abs() < 1e-6, "got {}", calc.distance(1));
+
+        let expected = f32::cosine(&[5.0, 6.0, 7.0, 8.0], &[1.0, 2.0, 3.0, 4.0]);
+        assert!(
+            (calc.distance(0) - expected).abs() < 1e-6,
+            "{} vs {expected}",
+            calc.distance(0)
+        );
     }
 
-    /// Non-Dot metrics keep the default per-id path, so the batch must be
-    /// bit-for-bit identical to individual `distance()` calls (no AMX involved).
     #[test]
-    fn test_distance_batch_16_f16_l2_falls_through() {
-        let (storage, query) = make_random_f16(64, 100, DistanceType::L2, 5);
-        let calc = storage.dist_calculator(query, 0.0);
-        let ids: [u32; 16] = std::array::from_fn(|i| i as u32 + 3);
-        let mut batch = [0f32; 16];
-        calc.distance_batch_16(&ids, &mut batch, 16);
-        for (i, &id) in ids.iter().enumerate() {
-            assert_eq!(batch[i].to_bits(), calc.distance(id).to_bits(), "id={id}");
-        }
+    fn normalized_f16_cosine_keeps_self_match_at_zero_lower_bound() {
+        let values = Float16Array::from(vec![
+            f16::from_f32(7.0),
+            f16::from_f32(47.0),
+            f16::from_f32(13.0),
+        ]);
+        let raw = FixedSizeListArray::try_new_from_values(values, 3).unwrap();
+        let normalized = lance_linalg::kernels::normalize_fsl(&raw).unwrap();
+        let query = normalized.value(0);
+        let batch = make_flat_test_batch(normalized, 0);
+        let storage = FlatFloatStorage::try_from_batch(
+            batch,
+            &FlatMetadata { dim: 3 },
+            DistanceType::Cosine,
+            None,
+        )
+        .unwrap();
+
+        let distance = storage.dist_calculator(query, 0.0).distance(0);
+        assert!(
+            distance >= 0.0,
+            "lower_bound=0 would drop self-match: {distance}"
+        );
+    }
+
+    #[test]
+    fn test_deep_size_accounts_for_cached_norms() {
+        let values = Float32Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let vectors = FixedSizeListArray::try_new_from_values(values, 4).unwrap();
+
+        let cosine = FlatFloatStorage::new(vectors.clone(), DistanceType::Cosine);
+        let l2 = FlatFloatStorage::new(vectors, DistanceType::L2);
+        assert!(
+            cosine.deep_size_of() > l2.deep_size_of(),
+            "cosine storage must report the cached norms: {} vs {}",
+            cosine.deep_size_of(),
+            l2.deep_size_of()
+        );
     }
 }

@@ -49,7 +49,10 @@ pub fn project(input: Arc<dyn ExecutionPlan>, projection: &ArrowSchema) -> Resul
         exprs.push((expr, name));
     }
 
-    ProjectionExec::try_new(exprs, input)
+    // Carry the requested schema's metadata rather than the input's, so the output
+    // schema is the one asked for. `UnionExec` relabels any input whose schema,
+    // metadata included, differs from the union's.
+    ProjectionExec::try_new_with_schema_metadata(exprs, input, projection)
 }
 
 fn selection_as_expr(
@@ -259,7 +262,10 @@ mod tests {
                     true,
                 ),
             ])
-            .with_metadata([("key".into(), "value".into())].into()),
+            .with_metadata(std::collections::HashMap::from([(
+                "key".to_string(),
+                "value".to_string(),
+            )])),
         );
 
         // Only needs to be one row

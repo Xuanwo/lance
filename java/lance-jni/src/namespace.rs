@@ -10,6 +10,7 @@ use jni::JNIEnv;
 use jni::objects::{GlobalRef, JByteArray, JMap, JObject, JString, JValue};
 use jni::sys::{jbyteArray, jlong, jobject, jstring};
 use lance_namespace::LanceNamespace as LanceNamespaceTrait;
+use lance_namespace::compat::merge_insert_request_from_json;
 use lance_namespace::models::*;
 use lance_namespace_impls::{
     ConnectBuilder, DirectoryNamespace, DirectoryNamespaceBuilder, DynamicContextProvider,
@@ -17,6 +18,9 @@ use lance_namespace_impls::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::arrow_compat::{
+    ipc_schema, java_narrow_decimal_message, reject_java_narrow_decimals_in_ipc, widen_ipc_for_java,
+};
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::utils::to_rust_map;
@@ -691,7 +695,14 @@ impl JavaLanceNamespace {
             // Deserialize JSON to Java request object via ObjectMapper
             let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
 
-            let jdata = env.byte_array_from_slice(&data).map_err(|e| {
+            let widened = widen_ipc_for_java(&data).map_err(|e| {
+                lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
+                    "Failed to widen Arrow IPC data for {}: {}",
+                    method_name, e
+                ))))
+            })?;
+            let data = widened.as_deref().unwrap_or(&data);
+            let jdata = env.byte_array_from_slice(data).map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
                     "Failed to create byte array: {}",
                     e
@@ -816,6 +827,11 @@ impl JavaLanceNamespace {
                 ))))
             })?;
 
+            if let Some(message) =
+                ipc_schema(&bytes).and_then(|schema| java_narrow_decimal_message(&schema))
+            {
+                return Err(lance_core::Error::not_supported(message));
+            }
             Ok(Bytes::from(bytes))
         })
         .await
@@ -1914,7 +1930,8 @@ pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_mergeInsertIn
             handle,
             request_json,
             request_data,
-            |namespace_client, req, data| {
+            |namespace_client, req: serde_json::Value, data| {
+                let req = merge_insert_request_from_json(req)?;
                 block_on(namespace_client.inner.merge_insert_into_table(req, data))
             }
         ),
@@ -2864,7 +2881,8 @@ pub extern "system" fn Java_org_lance_namespace_RestNamespace_mergeInsertIntoTab
             handle,
             request_json,
             request_data,
-            |namespace_client, req, data| {
+            |namespace_client, req: serde_json::Value, data| {
+                let req = merge_insert_request_from_json(req)?;
                 block_on(namespace_client.inner.merge_insert_into_table(req, data))
             }
         ),
@@ -3545,6 +3563,7 @@ where
         .map_err(|e| Error::input_error(format!("Failed to parse request JSON: {}", e)))?;
 
     let data_vec = env.convert_byte_array(request_data)?;
+    reject_java_narrow_decimals_in_ipc(&data_vec)?;
     let data = bytes::Bytes::from(data_vec);
 
     let response = f(namespace, request, data).map_err(Error::from)?;
@@ -3567,8 +3586,9 @@ fn call_namespace_query_method<'local>(
         .map_err(|e| Error::input_error(format!("Failed to parse request JSON: {}", e)))?;
 
     let result_bytes = block_on(namespace.inner.query_table(request)).map_err(Error::from)?;
+    let widened = widen_ipc_for_java(&result_bytes)?;
 
-    let byte_array = env.byte_array_from_slice(&result_bytes)?;
+    let byte_array = env.byte_array_from_slice(widened.as_deref().unwrap_or(&result_bytes))?;
     Ok(byte_array)
 }
 
@@ -3674,6 +3694,7 @@ where
         .map_err(|e| Error::input_error(format!("Failed to parse request JSON: {}", e)))?;
 
     let data_vec = env.convert_byte_array(request_data)?;
+    reject_java_narrow_decimals_in_ipc(&data_vec)?;
     let data = bytes::Bytes::from(data_vec);
 
     let response = f(namespace, request, data).map_err(Error::from)?;
@@ -3696,8 +3717,9 @@ fn call_rest_namespace_query_method<'local>(
         .map_err(|e| Error::input_error(format!("Failed to parse request JSON: {}", e)))?;
 
     let result_bytes = block_on(namespace.inner.query_table(request)).map_err(Error::from)?;
+    let widened = widen_ipc_for_java(&result_bytes)?;
 
-    let byte_array = env.byte_array_from_slice(&result_bytes)?;
+    let byte_array = env.byte_array_from_slice(widened.as_deref().unwrap_or(&result_bytes))?;
     Ok(byte_array)
 }
 // ============================================================================

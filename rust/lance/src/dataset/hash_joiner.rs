@@ -5,9 +5,12 @@
 
 use std::sync::Arc;
 
+use super::update_join::skip_null::{interleave_column_skipping_nulls, null_mask};
 use crate::{Dataset, Error, Result};
 use arrow_array::ArrayRef;
 use arrow_array::{Array, RecordBatch, RecordBatchReader, new_null_array};
+use arrow_buffer::NullBuffer;
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_row::{OwnedRow, RowConverter, Rows, SortField};
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use arrow_select::interleave::interleave;
@@ -25,6 +28,11 @@ pub struct HashJoiner {
     batches: Vec<RecordBatch>,
 
     out_schema: SchemaRef,
+
+    /// Right-hand null masks per output column, computed once by [`Self::with_skip_null`].
+    /// Empty when nulls overwrite left values; otherwise `None` for a column without
+    /// right-hand nulls, else one entry per right batch (`None` if that batch has no nulls).
+    skip_null_masks: Vec<Option<Arc<[Option<NullBuffer>]>>>,
 }
 
 fn column_to_rows(column: ArrayRef) -> Result<Rows> {
@@ -37,10 +45,44 @@ impl HashJoiner {
     /// Create a new `HashJoiner`, building the hash index.
     ///
     /// Will run in parallel over batches using all available cores.
+    /// Returns an input error if the right-side join column contains duplicate keys,
+    /// including duplicate nulls.
     pub async fn try_new(reader: Box<dyn RecordBatchReader + Send>, on: &str) -> Result<Self> {
+        Self::try_new_impl(reader, on, true).await
+    }
+
+    /// Create a new `HashJoiner` that permits duplicate right-side keys.
+    ///
+    /// When a key occurs more than once, which matching row is selected is
+    /// undefined. This is used by the fragment update path, whose low-level
+    /// contract permits duplicates; merge-insert keeps the stricter
+    /// [`Self::try_new`] behavior.
+    pub(crate) async fn try_new_allow_duplicates(
+        reader: Box<dyn RecordBatchReader + Send>,
+        on: &str,
+    ) -> Result<Self> {
+        Self::try_new_impl(reader, on, false).await
+    }
+
+    async fn try_new_impl(
+        reader: Box<dyn RecordBatchReader + Send>,
+        on: &str,
+        reject_duplicates: bool,
+    ) -> Result<Self> {
         // Check column exist
         let schema = reader.schema();
         schema.field_with_name(on)?;
+        let keep_indices: Vec<usize> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, field)| if field.name() == on { None } else { Some(i) })
+            .collect();
+        if keep_indices.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "The right side has no columns besides the join key '{on}', so there is nothing to merge"
+            )));
+        }
 
         // Hold all data in memory for simple implementation. Can do external sort later.
         // This is a blocking operation, so we'll run it in a separate thread.
@@ -55,12 +97,6 @@ impl HashJoiner {
 
         let map = DashMap::new();
 
-        let keep_indices: Vec<usize> = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, field)| if field.name() == on { None } else { Some(i) })
-            .collect();
         let out_schema: Arc<arrow_schema::Schema> = Arc::new(schema.project(&keep_indices)?);
         let right_batches = batches
             .iter()
@@ -81,10 +117,21 @@ impl HashJoiner {
                 let map = map.clone();
                 async move {
                     let column = batch[on].clone();
+                    let on = on.to_owned();
                     let task_result = task::spawn_blocking(move || {
-                        let rows = column_to_rows(column)?;
+                        let rows = column_to_rows(column.clone())?;
                         for (row_i, row) in rows.iter().enumerate() {
-                            map.insert(row.owned(), (batch_i, row_i));
+                            if map.insert(row.owned(), (batch_i, row_i)).is_some()
+                                && reject_duplicates
+                            {
+                                let options = FormatOptions::default().with_null("NULL");
+                                let formatter = ArrayFormatter::try_new(column.as_ref(), &options)?;
+                                let key = formatter.value(row_i);
+                                return Err(Error::invalid_input(format!(
+                                    "Duplicate right-side join key in column '{on}': {key} \
+                                     (batch {batch_i}, row {row_i}). Right-side join keys must be unique."
+                                )));
+                            }
                         }
                         Ok(())
                     })
@@ -111,7 +158,29 @@ impl HashJoiner {
             index_type,
             batches: right_batches,
             out_schema,
+            skip_null_masks: Vec::new(),
         })
+    }
+
+    /// Makes [`Self::collect_with_fallback`] keep the left value for a matched row whose
+    /// right-hand value is null. Only top-level (logical) nulls are considered.
+    pub(super) fn with_skip_null(mut self, skip_null: bool) -> Self {
+        // The right side never changes, so the masks are computed once instead of per left batch.
+        self.skip_null_masks = if skip_null {
+            (0..self.out_schema.fields().len())
+                .map(|column_i| {
+                    let masks = self
+                        .batches
+                        .iter()
+                        .map(|batch| null_mask(batch.column(column_i)))
+                        .collect::<Arc<[_]>>();
+                    masks.iter().any(Option::is_some).then_some(masks)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self
     }
 
     /// Returns the schema of data yielded by `collect()`.
@@ -166,6 +235,8 @@ impl HashJoiner {
                 }
                 arrays.push(Arc::new(new_null_array(arrays[0].data_type(), 1)));
 
+                let column_name = self.batches[0].schema().field(column_i).name().clone();
+
                 // Clone of indices we can send to a new thread
                 let indices = indices.clone();
 
@@ -178,7 +249,7 @@ impl HashJoiner {
                     .await;
                     match task_result {
                         Ok(Ok(array)) => {
-                            Self::check_lance_support_null(&array, dataset)?;
+                            Self::check_lance_support_null(&column_name, &array, dataset)?;
                             Ok(array)
                         }
                         Ok(Err(err)) => Err(err),
@@ -193,26 +264,28 @@ impl HashJoiner {
         Ok(RecordBatch::try_new(self.batches[0].schema(), columns)?)
     }
 
-    pub fn check_lance_support_null(array: &ArrayRef, dataset: &Dataset) -> Result<()> {
-        if array.null_count() > 0 && !dataset.lance_supports_nulls(array.data_type()) {
-            return Err(Error::invalid_input(format!(
-                "Join produced null values for type: {:?}, but storing \
-                 nulls for this data type is not supported by the \
-                 dataset's current Lance file format version: {:?}. This \
-                 can be caused by an explicit null in the new data.",
-                array.data_type(),
-                dataset
-                    .manifest()
-                    .data_storage_format
-                    .lance_file_version()
-                    .unwrap()
-            )));
-        }
-        Ok(())
+    pub fn check_lance_support_null(
+        column_name: &str,
+        array: &ArrayRef,
+        dataset: &Dataset,
+    ) -> Result<()> {
+        super::versions::validate_nulls(
+            dataset.manifest().data_storage_format.lance_file_format(),
+            column_name,
+            array.data_type(),
+            array.null_count() > 0,
+        )
     }
 
     /// Collecting the data using the index column from left table,
     /// invalid join column values in left table will be filled with origin values in left table
+    ///
+    /// With [`Self::with_skip_null`], a matched row whose right-hand value is null also keeps
+    /// the left value.
+    ///
+    /// Also returns the rows updated in each column. `None` means every matched row is updated
+    /// in every column. Otherwise there is one entry per column: `Some(rows)` marks the rows that
+    /// take a right-hand value, and `None` means the column updates every matched row.
     ///
     /// Will run in parallel over columns using all available cores.
     pub(super) async fn collect_with_fallback(
@@ -220,7 +293,7 @@ impl HashJoiner {
         left_batch: &RecordBatch,
         index_column: ArrayRef,
         dataset: &Dataset,
-    ) -> Result<RecordBatch> {
+    ) -> Result<(RecordBatch, Option<Vec<Option<Vec<bool>>>>)> {
         if index_column.data_type() != &self.index_type {
             return Err(Error::invalid_input(format!(
                 "Index column type mismatch: expected {}, got {}",
@@ -254,19 +327,27 @@ impl HashJoiner {
                     arrays.push(batch.column(column_i).clone());
                 }
                 arrays.push(left_batch.column(column_i).clone());
+                let column_name = self.batches[0].schema().field(column_i).name().clone();
+                // Only columns with right-hand nulls need their own indices; the rest share `indices`.
+                let null_masks = self.skip_null_masks.get(column_i).cloned().flatten();
                 // Clone of indices we can send to a new thread
                 let indices = indices.clone();
                 async move {
                     let task_result = task::spawn_blocking(move || {
                         let array_refs = arrays.iter().map(|x| x.as_ref()).collect::<Vec<_>>();
-                        interleave(array_refs.as_ref(), indices.as_ref())
-                            .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))
+                        interleave_column_skipping_nulls(
+                            &array_refs,
+                            &indices,
+                            left_batch_index,
+                            null_masks.as_deref(),
+                        )
+                        .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))
                     })
                     .await;
                     match task_result {
-                        Ok(Ok(array)) => {
-                            Self::check_lance_support_null(&array, dataset)?;
-                            Ok(array)
+                        Ok(Ok((array, column_updated_rows))) => {
+                            Self::check_lance_support_null(&column_name, &array, dataset)?;
+                            Ok((array, column_updated_rows))
                         }
                         Ok(Err(err)) => Err(err),
                         Err(err) => Err(Error::invalid_input(format!("HashJoiner: {}", err))),
@@ -276,7 +357,15 @@ impl HashJoiner {
             .buffered(get_num_compute_intensive_cpus())
             .try_collect::<Vec<_>>()
             .await?;
-        Ok(RecordBatch::try_new(self.batches[0].schema(), columns)?)
+        let (columns, updated_rows_each_column): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+        let updated_rows_each_column = updated_rows_each_column
+            .iter()
+            .any(Option::is_some)
+            .then_some(updated_rows_each_column);
+        Ok((
+            RecordBatch::try_new(self.batches[0].schema(), columns)?,
+            updated_rows_each_column,
+        ))
     }
 
     /// Returns `true` for each row where [collect_with_fallback] would take values from the
@@ -305,6 +394,57 @@ mod tests {
         Dataset::write(batches, &uri, None).await.unwrap();
 
         Dataset::open(&uri).await.unwrap()
+    }
+
+    #[test]
+    fn test_null_validation_is_selected_by_exact_version() {
+        use lance_file::version::ConcreteFileVersion;
+
+        assert!(
+            super::super::versions::validate_nulls(
+                ConcreteFileVersion::V1,
+                "i",
+                &DataType::Int32,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            super::super::versions::validate_nulls(
+                ConcreteFileVersion::V1,
+                "s",
+                &DataType::Utf8,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::super::versions::validate_nulls(
+                ConcreteFileVersion::V2_0,
+                "st",
+                &DataType::Struct(arrow_schema::Fields::empty()),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            super::super::versions::validate_nulls(
+                ConcreteFileVersion::V2_1,
+                "st",
+                &DataType::Struct(arrow_schema::Fields::empty()),
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::super::versions::validate_nulls(
+                ConcreteFileVersion::V1,
+                "i",
+                &DataType::Int32,
+                false,
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]

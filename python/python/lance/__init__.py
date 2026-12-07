@@ -6,9 +6,16 @@ from __future__ import annotations
 import logging
 import os
 import warnings
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from . import io, log
+from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
+from ._dataset.index import Index, IndexFile
+from ._dataset.merge_insert import MergeInsertBuilder
+from ._dataset.optimize import AutoCleanupConfig
+from ._dataset.scanner import LanceScanner
+from ._dataset.stats import DataStatistics, FieldStatistics
+from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
     Blob,
     BlobArray,
@@ -17,21 +24,16 @@ from .blob import (
     BlobDescriptorArrayBuilder,
     BlobFile,
     DedicatedBlobWriter,
+    ManagedBlobWriter,
     PackedBlobWriter,
     blob_array,
     blob_field,
+    read_blob_file_ranges,
+    read_blob_files,
 )
 from .dataset import (
-    DataStatistics,
-    FieldStatistics,
-    Index,
-    IndexFile,
     LanceDataset,
-    LanceOperation,
-    LanceScanner,
-    MergeInsertBuilder,
     Session,
-    Transaction,
     __version__,
     batch_udf,
     write_dataset,
@@ -44,10 +46,14 @@ from .lance import (
     CleanupStats,
     DatasetBasePath,
     FFILanceTableProvider,
+    FragmentAddColumnsCleanup,
+    FtsToken,
+    InsertedRowsFilter,
     ScanStatistics,
     bytes_read_counter,
     iops_counter,
     simd_info,
+    tokenize,
 )
 from .mem_wal import (
     CompactedSsTable,
@@ -61,22 +67,16 @@ from .mem_wal import (
     ShardWriter,
     evaluate_sharding_spec,
 )
-from .namespace import (
-    DescribeTableRequest,
-    LanceNamespace,
-)
 from .progress import IndexProgress
 from .schema import json_to_schema, schema_to_json
 from .util import sanitize_ts
 
 if TYPE_CHECKING:
-    from datetime import datetime
     from pathlib import Path
 
     from lance.commit import CommitLock
-    from lance.dependencies import pandas as pd
-
-    ts_types = Union[datetime, pd.Timestamp, str]
+    from lance.namespace import LanceNamespace
+    from lance.util import ts_types
 
 
 __all__ = [
@@ -87,19 +87,30 @@ __all__ = [
     "DedicatedBlobWriter",
     "BlobDescriptorArrayBuilder",
     "PackedBlobWriter",
+    "ManagedBlobWriter",
     "BlobDescriptor",
     "blob_array",
     "blob_field",
+    "read_blob_files",
+    "read_blob_file_ranges",
     "CleanupCandidateFile",
     "CleanupExplanation",
     "CleanupReferencedBranch",
     "CleanupStats",
+    "CleanupPolicy",
+    "CleanupRule",
+    "AutoCleanupConfig",
+    "KeepOne",
+    "RemoveAll",
     "DatasetBasePath",
     "DataStatistics",
     "FieldStatistics",
+    "FragmentAddColumnsCleanup",
     "FragmentMetadata",
+    "FtsToken",
     "Index",
     "IndexFile",
+    "InsertedRowsFilter",
     "LanceDataset",
     "LanceFragment",
     "LanceOperation",
@@ -117,6 +128,7 @@ __all__ = [
     "schema_to_json",
     "set_logger",
     "simd_info",
+    "tokenize",
     "write_dataset",
     "FFILanceTableProvider",
     "IndexProgress",
@@ -133,6 +145,29 @@ __all__ = [
 ]
 
 
+def _latest_version_before(ds, ts_cutoff, is_aware):
+    """Return the newest version whose timestamp is earlier than the cutoff.
+
+    A recent cutoff is answered from the newest page of versions. On a miss the
+    whole history is listed once; continuing by offset would skip the answer if
+    cleanup removed versions between two calls. The largest matching version is
+    returned whatever the order of the timestamps.
+    """
+
+    def older(version):
+        # Version timestamps are naive local times. An aware cutoff is compared
+        # as an instant, which their fold keeps exact even in a repeated hour.
+        ts = version["timestamp"].astimezone() if is_aware else version["timestamp"]
+        return ts < ts_cutoff
+
+    page_size = 16
+    newest = ds.versions(limit=page_size, descending=True)
+    matches = [v["version"] for v in newest if older(v)]
+    if not matches and len(newest) == page_size:
+        matches = [v["version"] for v in ds.versions() if older(v)]
+    return max(matches, default=None)
+
+
 def dataset(
     uri: Optional[Union[str, Path]] = None,
     version: Optional[int | str] = None,
@@ -144,7 +179,7 @@ def dataset(
     default_scan_options: Optional[Dict[str, str]] = None,
     metadata_cache_size_bytes: Optional[int] = None,
     index_cache_size_bytes: Optional[int] = None,
-    read_params: Optional[Dict[str, any]] = None,
+    read_params: Optional[Dict[str, Any]] = None,
     session: Optional[Session] = None,
     namespace_client: Optional[LanceNamespace] = None,
     table_id: Optional[List[str]] = None,
@@ -163,8 +198,15 @@ def dataset(
         If specified, load a specific version of the Lance dataset. Else, loads the
         latest version. A version number (`int`) or a tag (`str`) can be provided.
     asof : optional, datetime or str
-        If specified, find the latest version created on or earlier than the given
-        argument value. If a version is already specified, this arg is ignored.
+        If specified, find the latest retained version created before the given
+        timestamp. Only versions still listed by :meth:`LanceDataset.versions`
+        are considered. If cleanup removed the version that was current at that
+        time, this can return an older retained version instead. Raises
+        ``ValueError`` if no retained version predates the timestamp.
+        If a version is already specified, this arg is ignored.
+        Pandas timestamps are accepted, but ``pandas.NaT`` raises ``ValueError``.
+        Strings use pandas parsing when installed; otherwise they must match
+        ``YYYY-MM-DD HH:MM:SS``. Use ``version`` for version numbers or tags.
     block_size : optional, int
         Block size in bytes. Provide a hint for the size of the minimal I/O request.
     commit_lock : optional, lance.commit.CommitLock
@@ -183,6 +225,9 @@ def dataset(
     storage_options : optional, dict
         Extra options that make sense for a particular storage connection. This is
         used to store connection parameters like credentials, endpoint, etc.
+        Set ``scheduler_error_mode`` to ``"fail_fast"`` to cancel the remaining
+        physical reads in a logical scheduler request after one read fails. The
+        default is ``"best_effort"``.
 
         For datasets with additional registered base paths, a key of the form
         ``base_<id>.<key>`` applies ``<key>`` only to the base path with that
@@ -265,6 +310,8 @@ def dataset(
 
         # Resolve the latest table metadata here. The requested dataset version is
         # applied by the lower-level dataset open path after namespace resolution.
+        from .namespace import DescribeTableRequest
+
         request = DescribeTableRequest(id=table_id, version=None)
         response = namespace_client.describe_table(request)
 
@@ -312,10 +359,10 @@ def dataset(
     )
     if version is None and asof is not None:
         ts_cutoff = sanitize_ts(asof)
-        ver_cutoff = max(
-            [v["version"] for v in ds.versions() if v["timestamp"] < ts_cutoff],
-            default=None,
-        )
+        # A tzinfo whose utcoffset() is None does not make the cutoff aware:
+        # Python still compares such datetimes as naive local times.
+        is_aware = ts_cutoff.utcoffset() is not None
+        ver_cutoff = _latest_version_before(ds, ts_cutoff, is_aware)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"
@@ -328,6 +375,8 @@ def dataset(
                 commit_lock=commit_lock,
                 index_cache_size=index_cache_size,
                 storage_options=storage_options,
+                # The first open already consumed any scope iterators.
+                default_scan_options=ds._default_scan_options,
                 metadata_cache_size_bytes=metadata_cache_size_bytes,
                 index_cache_size_bytes=index_cache_size_bytes,
                 read_params=read_params,
@@ -360,3 +409,14 @@ forkserver instead."
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(before=__warn_on_fork)
+
+
+# `lance.namespace` pulls in the generated `lance_namespace` REST client, which
+# costs more than a second of import time. Most users never touch a namespace,
+# so resolve these re-exports on first access instead of at `import lance`.
+def __getattr__(name: str):
+    if name in ("DescribeTableRequest", "LanceNamespace"):
+        from . import namespace
+
+        return getattr(namespace, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

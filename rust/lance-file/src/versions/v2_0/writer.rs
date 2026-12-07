@@ -2,19 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::panic;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
-
-use arrow_data::ArrayData;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
-use lance_core::datatypes::{Field, Schema as LanceSchema};
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::bit::pad_bytes;
 use lance_core::{Error, Result};
-use lance_encoding::decoder::PageEncoding;
 use lance_encoding::encoder::{
     ArrayFieldEncodingStrategy, BatchEncoder, EncodeTask, EncodedBatch, EncodedPage,
     EncodingOptions, FieldEncoder, FieldEncodingStrategy, OutOfLineBuffers,
@@ -35,17 +32,16 @@ use crate::format::MAGIC;
 use crate::format::pb;
 use crate::format::pbfile;
 use crate::format::pbfile::DirectEncoding;
+use crate::writer::structural::{drain_pending_encodes, unusable_writer_error};
 use crate::writer::{
-    ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, FileWriteSummary, FileWriterOptions,
-    PAGE_BUFFER_ALIGNMENT,
+    ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriteResult, FileWriteSummary,
+    FileWriterOptions, PAGE_BUFFER_ALIGNMENT,
 };
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
-// In 2.1+, we split large pages on read instead of write to avoid empty pages
-// and small pages issues. However, we keep the write-time limit at 32MB to avoid
-// potential regressions in 2.0 format readers.
-//
-// This limit is not applied in the 2.1 writer
+// Keep the 32 MiB write-time limit for compatibility with 2.0 readers.
+// In 2.1+, the write-time limit applies only to eligible wide variable-width
+// values. Other large pages are split on read.
 const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 // Total in-memory budget for buffering serialized page metadata before flushing
 // to the spill file. Divided evenly across columns (with a floor of 64 bytes).
@@ -156,6 +152,7 @@ enum PageSpillState {
 pub struct Writer {
     writer: Box<dyn ObjectWriter>,
     schema: Option<LanceSchema>,
+    expected_types: Option<ExpectedTypes>,
     column_writers: Vec<Box<dyn FieldEncoder>>,
     column_metadata: Vec<pbfile::ColumnMetadata>,
     field_id_to_column_indices: Vec<(u32, u32)>,
@@ -171,6 +168,10 @@ pub struct Writer {
     encoding_strategy: Box<dyn FieldEncodingStrategy>,
     options: FileWriterOptions,
     page_spill: Option<PageSpillState>,
+    /// Batches whose pages are being encoded but are not yet written.
+    pending: VecDeque<FuturesOrdered<EncodeTask>>,
+    /// Set when pending pages were discarded after a failed write.
+    failed: bool,
 }
 
 fn initial_column_metadata() -> pbfile::ColumnMetadata {
@@ -202,6 +203,7 @@ impl Writer {
         Self {
             writer: object_writer,
             schema: None,
+            expected_types: None,
             column_writers: Vec::new(),
             column_metadata: Vec::new(),
             num_columns: 0,
@@ -212,6 +214,8 @@ impl Writer {
             schema_metadata: HashMap::new(),
             page_spill: None,
             encoding_strategy: Box::new(ArrayFieldEncodingStrategy::new()),
+            pending: VecDeque::new(),
+            failed: false,
             options,
         }
     }
@@ -244,10 +248,7 @@ impl Writer {
             buffer_sizes.push(buffer.len() as u64);
             Self::do_write_buffer(&mut self.writer, &buffer).await?;
         }
-        let encoded_encoding = match encoded_page.description {
-            PageEncoding::Legacy(array_encoding) => Any::from_msg(&array_encoding)?.encode_to_vec(),
-            PageEncoding::Structural(page_layout) => Any::from_msg(&page_layout)?.encode_to_vec(),
-        };
+        let encoded_encoding = crate::writer::encode_page_encoding(&encoded_page.description)?;
         let page = pbfile::column_metadata::Page {
             buffer_offsets,
             buffer_sizes,
@@ -286,14 +287,30 @@ impl Writer {
         //
         // Also, there is no point in trying to make write_page parallel anyways
         // because we wouldn't want buffers getting mixed up across pages.
+        // Encoding futures can already own work in the shared CPU pool.
+        // Dropping them on the first error would detach that work. Stop writes
+        // after failure but retain and drain every accepted encoder join.
+        let mut first_error = None;
         while let Some(encoding_task) = encoding_tasks.next().await {
-            let encoded_page = encoding_task?;
-            self.write_page(encoded_page).await?;
+            if first_error.is_some() {
+                continue;
+            }
+            let result = match encoding_task {
+                Ok(page) => self.write_page(page).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                first_error = Some(error);
+            }
         }
-        // It's important to flush here, we don't know when the next batch will arrive
-        // and the underlying cloud store could have writes in progress that won't advance
-        // until we interact with the writer again.  These in-progress writes will time out
-        // if we don't flush.
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        // Flushing here reaps any upload that has already failed, so the error
+        // is attributed to this batch rather than to whichever later batch or
+        // the shutdown happens to poll the writer next. It does not wait for
+        // in-flight uploads: those are spawned tasks the runtime drives on its
+        // own, and blocking on them would stall the next batch behind them.
         self.writer.flush().await?;
         Ok(())
     }
@@ -309,35 +326,29 @@ impl Writer {
         Ok(())
     }
 
-    fn verify_field_nullability(arr: &ArrayData, field: &Field) -> Result<()> {
-        if !field.nullable && arr.null_count() > 0 {
-            return Err(Error::invalid_input(format!(
-                "The field `{}` contained null values even though the field is marked non-null in the schema",
-                field.name
-            )));
-        }
-
-        for (child_field, child_arr) in field.children.iter().zip(arr.child_data()) {
-            Self::verify_field_nullability(child_arr, child_field)?;
-        }
-
-        Ok(())
-    }
-
-    fn verify_nullability_constraints(&self, batch: &RecordBatch) -> Result<()> {
-        for (col, field) in batch
-            .columns()
-            .iter()
-            .zip(self.schema.as_ref().unwrap().fields.iter())
-        {
-            Self::verify_field_nullability(&col.to_data(), field)?;
-        }
-        Ok(())
+    fn prepare_field_arrays(
+        &mut self,
+        field_arrays: Vec<(usize, ArrayRef)>,
+    ) -> Result<Vec<(usize, ArrayRef)>> {
+        field_arrays
+            .into_iter()
+            .map(|(field_idx, array)| {
+                let array = self.column_writers[field_idx].prepare_array(array)?;
+                Ok((field_idx, array))
+            })
+            .collect()
     }
 
     fn initialize(&mut self, mut schema: LanceSchema) -> Result<()> {
+        self.options.validate()?;
         let cache_bytes_per_column = if let Some(data_cache_bytes) = self.options.data_cache_bytes {
-            data_cache_bytes / schema.fields.len() as u64
+            let cache_owners = schema
+                .fields
+                .iter()
+                .map(super::cache_owner_count)
+                .sum::<usize>()
+                .max(1);
+            data_cache_bytes / cache_owners as u64
         } else {
             8 * 1024 * 1024
         };
@@ -387,14 +398,8 @@ impl Writer {
         Ok(self.schema.as_ref().unwrap())
     }
 
-    #[instrument(skip_all, level = "debug")]
-    fn encode_batch(
-        &mut self,
-        batch: &RecordBatch,
-        external_buffers: &mut OutOfLineBuffers,
-    ) -> Result<Vec<Vec<EncodeTask>>> {
-        let field_arrays = self
-            .schema
+    fn field_arrays(&self, batch: &RecordBatch) -> Result<Vec<(usize, ArrayRef)>> {
+        self.schema
             .as_ref()
             .unwrap()
             .fields
@@ -413,8 +418,7 @@ impl Writer {
                         ))?;
                 Ok((field_idx, array.clone()))
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.encode_columns(&field_arrays, external_buffers)
+            .collect()
     }
 
     // Encode a set of `(field index, array)` pairs, each advancing only its own
@@ -467,6 +471,102 @@ impl Writer {
     /// Note: the future returned by this method may complete before the data has been fully
     /// flushed to the file (some data may be in the data cache or the I/O cache)
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.flush_pending().await?;
+        if let Some(encoding_tasks) = self.schedule_batch(batch, false).await? {
+            self.write_pages(encoding_tasks).await?;
+        }
+        Ok(())
+    }
+
+    /// Schedule one record batch and defer writing its pages.
+    ///
+    /// The batch's page encodes are spawned now and run in the background while up to
+    /// `max_pending` earlier batches wait to be written, always in the order the batches
+    /// were given. The output is identical to [`Self::write_batch`].
+    ///
+    /// A batch whose encoding needs out-of-line buffers is rejected while any earlier
+    /// batch is unwritten; the writer cannot be used afterwards. Any other operation on the
+    /// writer first writes all pending batches.
+    ///
+    /// A batch rejected by validation (for example a type mismatch) leaves the writer and
+    /// its pending batches untouched, so the caller may skip it and continue. If writing a
+    /// pending batch fails, the remaining pending encodes are run to completion and
+    /// discarded, and the writer is unusable: every later write and `finish` returns an
+    /// error rather than producing a file that lacks the discarded rows.
+    pub async fn write_batch_deferred(
+        &mut self,
+        batch: &RecordBatch,
+        max_pending: usize,
+    ) -> Result<()> {
+        self.ensure_usable()?;
+        self.ensure_initialized(batch)?;
+        let pages_pending = !self.pending.is_empty();
+        let scheduled = match self.schedule_batch(batch, pages_pending).await {
+            Ok(scheduled) => scheduled,
+            Err(err) => {
+                if self.failed {
+                    drain_pending_encodes(&mut self.pending).await;
+                }
+                return Err(err);
+            }
+        };
+        if let Some(tasks) = scheduled {
+            self.pending.push_back(tasks);
+        }
+        self.write_pending_beyond(max_pending).await
+    }
+
+    /// Write any pending batches before another writer operation.
+    ///
+    /// This is the entry point for operations other than the deferred write path. It
+    /// returns at once when nothing is pending and keeps the pending-write future on the
+    /// heap, so that the state machines of `tell`, `finish` and the other callers do not
+    /// grow by the size of the page-writing future.
+    async fn flush_pending(&mut self) -> Result<()> {
+        self.ensure_usable()?;
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        Box::pin(self.write_pending_beyond(0)).await
+    }
+
+    /// Write every batch scheduled by [`Self::write_batch_deferred`].
+    ///
+    /// If writing fails, the remaining pending encodes are run to completion and
+    /// discarded and the writer is unusable afterwards (see [`Self::write_batch_deferred`]).
+    pub async fn write_pending(&mut self) -> Result<()> {
+        self.ensure_usable()?;
+        self.write_pending_beyond(0).await
+    }
+
+    /// Write the oldest pending batches until at most `keep` remain.
+    async fn write_pending_beyond(&mut self, keep: usize) -> Result<()> {
+        while self.pending.len() > keep {
+            let Some(tasks) = self.pending.pop_front() else {
+                break;
+            };
+            if let Err(err) = self.write_pages(tasks).await {
+                // The file now lacks these pages and the ones still pending.
+                self.failed = true;
+                drain_pending_encodes(&mut self.pending).await;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(unusable_writer_error());
+        }
+        Ok(())
+    }
+
+    async fn schedule_batch(
+        &mut self,
+        batch: &RecordBatch,
+        pages_pending: bool,
+    ) -> Result<Option<FuturesOrdered<EncodeTask>>> {
         debug!(
             "write_batch called with {} rows, {} columns, and {} bytes of data",
             batch.num_rows(),
@@ -474,10 +574,18 @@ impl Writer {
             batch.get_array_memory_size()
         );
         self.ensure_initialized(batch)?;
-        self.verify_nullability_constraints(batch)?;
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("ensure_initialized sets the schema");
+        self.expected_types
+            .get_or_insert_with(|| ExpectedTypes::new(schema))
+            .check_batch(batch)?;
+        let field_arrays = self.field_arrays(batch)?;
+        let field_arrays = self.prepare_field_arrays(field_arrays)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
             return Err(Error::invalid_input_source(
@@ -486,11 +594,21 @@ impl Writer {
         }
         // First we push each array into its column writer.  This may or may not generate enough
         // data to trigger an encoding task.  We collect any encoding tasks into a queue.
-        let mut external_buffers =
-            OutOfLineBuffers::new(self.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
-        let encoding_tasks = self.encode_batch(batch, &mut external_buffers)?;
+        let mut external_buffers = OutOfLineBuffers::new(
+            self.writer.tell().await? as u64,
+            PAGE_BUFFER_ALIGNMENT as u64,
+        );
+        let encoding_tasks = self.encode_columns(&field_arrays, &mut external_buffers)?;
+        let external_buffers = external_buffers.take_buffers();
+        if pages_pending && !external_buffers.is_empty() {
+            self.failed = true;
+            return Err(Error::invalid_input(
+                "a deferred batch needs out-of-line buffers while earlier batches are unwritten; \
+                 write it with write_batch instead",
+            ));
+        }
         // Next, write external buffers
-        for external_buffer in external_buffers.take_buffers() {
+        for external_buffer in external_buffers {
             Self::do_write_buffer(&mut self.writer, &external_buffer).await?;
         }
 
@@ -510,9 +628,13 @@ impl Writer {
         }
         self.rows_written += num_rows;
 
-        self.write_pages(encoding_tasks).await?;
+        Ok(Some(encoding_tasks))
+    }
 
-        Ok(())
+    pub fn prepare_for_flush(&mut self) {
+        for encoder in &mut self.column_writers {
+            encoder.prepare_for_flush();
+        }
     }
 
     /// Write a single column, advancing only that column's row counter.
@@ -545,27 +667,31 @@ impl Writer {
     /// # }
     /// ```
     pub async fn write_column(&mut self, column_index: usize, array: ArrayRef) -> Result<()> {
+        self.flush_pending().await?;
         let schema = self.schema.as_ref().ok_or_else(|| {
             Error::invalid_input_source(
                 "write_column requires the writer to be created with an explicit schema".into(),
             )
         })?;
-        let field = schema.fields.get(column_index).ok_or_else(|| {
-            Error::invalid_input_source(
+        if column_index >= schema.fields.len() {
+            return Err(Error::invalid_input_source(
                 format!(
                     "write_column: field index {} is out of bounds (schema has {} fields)",
                     column_index,
                     schema.fields.len()
                 )
                 .into(),
-            )
-        })?;
+            ));
+        }
         if array.len() as u64 > u32::MAX as u64 {
             return Err(Error::invalid_input_source(
                 "cannot write Lance files with more than 2^32 rows".into(),
             ));
         }
-        Self::verify_field_nullability(&array.to_data(), field)?;
+        self.expected_types
+            .get_or_insert_with(|| ExpectedTypes::new(schema))
+            .check_column(column_index, &array)?;
+        let array = self.column_writers[column_index].prepare_array(array)?;
 
         // A never-advanced field simply remains a zero-length column, which the
         // encoders handle at `finish` time.
@@ -624,7 +750,7 @@ impl Writer {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[col_idx] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len as usize))
+                        .get_range_u64(offset..offset + u64::from(len))
                         .await
                         .map_err(|e| Error::io_source(Box::new(e)))?;
                     pages.extend(decode_spilled_chunk(&data)?);
@@ -690,10 +816,12 @@ impl Writer {
     /// of rows in those buffers.
     pub fn initialize_with_external_metadata(
         &mut self,
-        schema: lance_core::datatypes::Schema,
+        mut schema: lance_core::datatypes::Schema,
         column_metadata: Vec<pbfile::ColumnMetadata>,
         rows_written: u64,
     ) {
+        self.schema_metadata
+            .extend(std::mem::take(&mut schema.metadata));
         self.schema = Some(schema);
         self.num_columns = column_metadata.len() as u32;
         self.column_metadata = column_metadata;
@@ -706,6 +834,7 @@ impl Writer {
     /// immediately.  This method returns the index of the global buffer (this will always
     /// start at 1 and increment by 1 each time this method is called)
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
+        self.flush_pending().await?;
         let position = self.writer.tell().await? as u64;
         let len = buffer.len() as u64;
         Self::do_write_buffer(&mut self.writer, &buffer).await?;
@@ -771,7 +900,12 @@ impl Writer {
     ///
     /// Returns a summary of the completed file write.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    pub(crate) async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         // 1. flush any remaining data and write out those pages
+        self.flush_pending().await?;
         let mut external_buffers =
             OutOfLineBuffers::new(self.tell().await?, PAGE_BUFFER_ALIGNMENT as u64);
         let encoding_tasks = self
@@ -794,6 +928,10 @@ impl Writer {
 
         // 3. write global buffers (we write the schema here)
         let global_buffer_offsets = self.write_global_buffers().await?;
+        let metadata_start = global_buffer_offsets
+            .first()
+            .map(|(position, _)| *position)
+            .ok_or_else(|| Error::internal("schema descriptor was not written"))?;
         let num_global_buffers = global_buffer_offsets.len() as u32;
 
         // 4. write the column metadatas
@@ -827,10 +965,11 @@ impl Writer {
         // 7. close the writer
         let write_result = ObjectWriter::shutdown(self.writer.as_mut()).await?;
 
-        Ok(FileWriteSummary {
+        let summary = FileWriteSummary {
             num_rows: self.rows_written,
             size_bytes: write_result.size as u64,
-        })
+        };
+        FileWriteResult::try_new(summary, metadata_start)
     }
 
     pub async fn abort(&mut self) {
@@ -839,11 +978,13 @@ impl Writer {
     }
 
     pub async fn tell(&mut self) -> Result<u64> {
+        self.flush_pending().await?;
         Ok(self.writer.tell().await? as u64)
     }
 
     /// Append a buffer whose metadata is supplied by the caller.
     pub async fn write_external_buffer(&mut self, bytes: &[u8]) -> Result<(u64, u64)> {
+        self.flush_pending().await?;
         let start = self.tell().await?;
         self.writer.write_all(bytes).await?;
         Ok((start, bytes.len() as u64))
@@ -885,14 +1026,7 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
             .page_infos
             .iter()
             .map(|page_info| {
-                let encoded_encoding = match &page_info.encoding {
-                    PageEncoding::Legacy(array_encoding) => {
-                        Any::from_msg(array_encoding)?.encode_to_vec()
-                    }
-                    PageEncoding::Structural(page_layout) => {
-                        Any::from_msg(page_layout)?.encode_to_vec()
-                    }
-                };
+                let encoded_encoding = crate::writer::encode_page_encoding(&page_info.encoding)?;
                 let (buffer_offsets, buffer_sizes): (Vec<_>, Vec<_>) = page_info
                     .buffer_offsets_and_sizes
                     .as_ref()
@@ -954,4 +1088,22 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
     data.put(MAGIC.as_slice());
 
     Ok(data.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn page_encoder_failure_drains_remaining_work() {
+        let store = lance_io::object_store::ObjectStore::memory();
+        let writer = store
+            .create(&object_store::path::Path::from("failure.lance"))
+            .await
+            .unwrap();
+        let mut writer =
+            super::Writer::new_lazy(writer, crate::writer::FileWriterOptions::default());
+        crate::writer::writer_tests::assert_page_encoder_failure_drains(move |tasks| async move {
+            writer.write_pages(tasks).await
+        })
+        .await;
+    }
 }

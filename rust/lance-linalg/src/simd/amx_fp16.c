@@ -10,50 +10,49 @@
 // dead-store barrier below) fails silently and only on some compilers, so it
 // must exist exactly once.
 //
-// One kernel:
-//   * `lance_amx_dot_f16_batch_16` -- one query against 16 candidates, for flat
-//     fp16 HNSW beam search. Ported in spirit from FAISS PR
+// Two kernels:
+//   * `lance_amx_dot_f16_batch_16` -- one query against 16 candidates, for
+//     choosing the IVF partitions a query probes (16 centroids per call).
+//     Ported in spirit from FAISS PR
 //     facebookresearch/faiss#5235's AMX-BF16 kernel: fp16 and bf16 are both
 //     2-byte tile elements consumed by the same `_tile_dp*ps` shape, so only the
 //     instruction (`_tile_dpbf16ps` -> `_tile_dpfp16ps`) and the element ->
 //     float conversion (bf16 bit-shift -> real IEEE fp16 via F16C `_cvtsh_ss`)
 //     differ. Its C tile is fed by three independent (A, B) tile pairs so three
 //     TDPFP16PS can be in flight at once; see the tile roles below.
-// ## Tile configuration is cached per thread, not reloaded per call
+//   * `lance_amx_dot_f16_gemm` -- an m x n GEMM, for scoring many vectors
+//     against many centroids at once (k-means assignment). Uses all eight tiles
+//     as a 2x2 register-blocked accumulator.
 //
-// The kernel's tile *shape* does not depend on its arguments: `dim` only
-// changes the loop trip count, so it has exactly one compile-time
-// constant shape (`SEARCH_TILES`). LDTILECFG, on the other hand,
-// is a full reconfiguration of the tile unit and costs on the order of a few
-// hundred cycles -- more than the ~64 cycles of useful tile work a dim-128
-// search call performs. Paying it per call would leave the search kernel
-// spending most of its time configuring.
+// ## Tile configuration is reloaded on every call
 //
-// So the configuration is loaded lazily and remembered in `t_loaded_cfg`, a
-// per-thread record of which shape is currently live on this logical processor.
-// `lance_amx_tile_ensure` reloads only when the *other* kernel has since taken
-// over the tile unit, which is why a kernel must pass its own
-// `LANCE_AMX_CFG_*` kind: the kind is the cache key, and a kernel that shared
-// a key with a different shape would run against the wrong one.
+// Each kernel has one compile-time tile shape (`SEARCH_TILES` / `GEMM_TILES`),
+// so caching its LDTILECFG is tempting: that reconfiguration costs a few
+// hundred cycles, against the ~64 cycles of useful tile work a dim-128 search
+// call performs. It is still wrong, because Lance does not own the tile unit:
+// LDTILECFG and TILERELEASE are architectural per-logical-processor state, so
+// another AMX user on the thread (oneDNN under PyTorch, ONNX Runtime, same
+// Python process) can retire or reshape a configuration Lance believes is live
+// -- a foreign TILERELEASE leaves the tiles in INIT and the next tile op raises
+// #UD, a foreign LDTILECFG silently substitutes wrong shapes. Neither is
+// observable from here, and a kernel reached from arbitrary Rust and C cannot
+// bound what runs between two of its own calls.
 //
-// The corollary is that the kernel does not execute TILERELEASE on the way out;
-// doing so would throw away exactly the state being cached. Tile data therefore
-// stays live (non-INIT) on threads that have run a kernel, so their context
-// switches carry the 8 KB of XTILEDATA in XSAVE until something releases it.
-// That is the intended trade: the search path issues these calls back to back,
-// once per beam-search flush. `lance_amx_tile_release` is the explicit teardown
-// for a caller that wants the state back -- shutdown, or a test that wants the
-// next call to reconfigure.
+// So nothing is cached: every kernel configures the tiles on entry and releases
+// them on exit, and pays that per call. Against a GEMM over a whole block of
+// vectors it is noise; against a batch-16 search it is most of the call, and is
+// spent anyway, because the alternative is a configuration whose validity this
+// file has no way to establish.
 //
 // ## Thread safety
 //
-// LDTILECFG sets per-logical-processor state. The spec tables below are
-// `static const` and therefore shareable, and the 64-byte config *image* is
-// always built on the calling thread's stack -- never in shared storage -- so
-// two threads running different kernels concurrently cannot corrupt each
-// other's configuration. `t_loaded_cfg` is `__thread` for the same reason: it
-// mirrors state the kernel owns per thread, and XTILECFG travels with the
-// thread across context switches and migrations as part of its XSAVE area.
+// LDTILECFG sets per-logical-processor state, and nothing here is shared
+// mutably: the spec tables are `static const` and the 64-byte config *image* is
+// built on the calling thread's stack, so one thread's shape can never reach
+// another's tile ops -- as with the XTILECFG it is loaded into, which rides in
+// the thread's own XSAVE area. That says nothing about what *other* libraries
+// on this thread have done to the tile unit, which is what reconfiguring on
+// every entry is for.
 //
 // SAFETY: executing any AMX tile instruction without first (a) confirming the
 // amx-tile + amx-fp16 CPUID bits and (b) obtaining XTILEDATA permission from
@@ -101,11 +100,12 @@ int lance_amx_fp16_request_perm(void) {
 // Shared tile configuration
 // ---------------------------------------------------------------------------
 
-// Tile configuration kinds. One per distinct tile shape, and simultaneously the
-// cache key `lance_amx_tile_ensure` compares against `t_loaded_cfg` and the
-// selector `lance_amx_tilecfg_image` exposes to the Rust tests. Kept in sync
-// with the `AMX_CFG_*` constants in `simd/amx_fp16.rs`.
+// Tile configuration kinds. One per distinct tile shape, and the selector
+// `lance_amx_tilecfg_image` exposes to the Rust tests so they can pin a shape
+// without executing a tile instruction. Kept in sync with the `AMX_CFG_*`
+// constants in `simd/amx_fp16.rs`.
 #define LANCE_AMX_CFG_SEARCH 0
+#define LANCE_AMX_CFG_GEMM 1
 
 // The 64-byte tile configuration image loaded by LDTILECFG
 // (`_tile_loadconfig`). Layout per Intel SDM: palette_id, start_row, 14
@@ -150,13 +150,8 @@ static void lance_amx_tilecfg_build(lance_amx_tilecfg *cfg,
   }
 }
 
-// Which `LANCE_AMX_CFG_*` shape is live on this thread's tile unit; -1 for
-// "none loaded", the state every thread starts in and the one
-// `lance_amx_tile_release` restores.
-static __thread int t_loaded_cfg = -1;
-
-// Make `cfg_kind` the loaded tile configuration, doing nothing if it already
-// is. See the file header for why this is cached rather than done per call.
+// Load the tile configuration described by `specs`. Unconditional: see the file
+// header for why no state is kept about what is already loaded.
 //
 // The barrier is not optional: some GCC versions do not model
 // _tile_loadconfig as reading the 64-byte cfg image, dead-store-eliminate the
@@ -164,27 +159,63 @@ static __thread int t_loaded_cfg = -1;
 // the first tile op (documented in FAISS #5235). Keeping it here, in the one
 // function that owns the image, is why kernels do not build configurations
 // themselves. Harmless under clang.
-static inline void lance_amx_tile_ensure(int cfg_kind,
-                                         const lance_amx_tile_spec *specs,
+static inline void lance_amx_tile_ensure(const lance_amx_tile_spec *specs,
                                          size_t n) {
-  if (t_loaded_cfg == cfg_kind) return;
   lance_amx_tilecfg cfg;
   lance_amx_tilecfg_build(&cfg, specs, n);
   __asm__ volatile("" : : "m"(cfg) : "memory");
   _tile_loadconfig(&cfg);
-  t_loaded_cfg = cfg_kind;
 }
 
-// Release this thread's tile state and forget the cached configuration, so the
-// next kernel call reconfigures from scratch.
+// Hand the tile unit back at the end of a kernel. Pairs with
+// `lance_amx_tile_ensure`, and must run on every exit path of a kernel that
+// configured tiles.
 //
-// The kernels deliberately never do this themselves. It exists for callers that
-// need the tile unit back in its INIT state -- a thread parking for a long time
-// (tile data is 8 KB of XSAVE state per context switch while it stays live), or
-// a test asserting that reconfiguration happens.
-void lance_amx_tile_release(void) {
+// Not for Lance's own benefit -- `lance_amx_tile_ensure` reloads on every entry,
+// so a stale configuration could never reach one of these kernels either way. It
+// is for everyone else on the thread: a live tile configuration keeps 8 KB of
+// XTILEDATA in this thread's XSAVE area across every context switch, and leaves
+// a shape another AMX user did not ask for sitting on hardware it also uses.
+//
+// Because it is nobody's correctness but the neighbours', deleting it leaves
+// every result right and every "did it crash?" test green. Only
+// `lance_amx_tilecfg_current_for_test`, which reads the hardware, notices.
+static inline void lance_amx_tile_done(void) { _tile_release(); }
+
+// Test hook: retire the tile configuration the way a *foreign* AMX user on this
+// thread would, so a test can put the tile unit in INIT under a kernel that is
+// about to run and check the kernel reconfigures instead of assuming.
+//
+// Hidden visibility because this manufactures the state the rest of this file
+// exists to prevent: it is linked into the crate for its regression test, but is
+// not something a shipped shared object should offer to whatever else is in the
+// process.
+//
+// TILERELEASE needs no XTILEDATA grant of its own -- XFD traps only instructions
+// that touch a TMM register -- but a test calling this is about to call a kernel
+// that does, so it should have gone through `amx_supported()` anyway.
+__attribute__((visibility("hidden"))) void lance_amx_tile_clobber_for_test(void) {
   _tile_release();
-  t_loaded_cfg = -1;
+}
+
+// Test hook: copy this logical processor's *live* tile configuration into the
+// 64 bytes at `out`, via STTILECFG. A `palette_id` of 0 means the tile unit is
+// in INIT state -- nothing configured.
+//
+// This reads the hardware rather than any record Lance keeps, which is what
+// makes it able to catch the half of this design that has no other symptom:
+// `lance_amx_tile_ensure` reloading on every entry is what keeps results
+// correct, so dropping `lance_amx_tile_done`'s release leaves behaviour right
+// and every "did it crash?" test passing, and only a live `palette_id` reported
+// back here says the tile unit was never handed over.
+//
+// STTILECFG does not touch a TMM register, so unlike the kernels it is legal
+// without the XTILEDATA grant. Hidden for the same reason as the clobber hook.
+__attribute__((visibility("hidden"))) void lance_amx_tilecfg_current_for_test(
+    uint8_t *out) {
+  lance_amx_tilecfg cfg;
+  _tile_storeconfig(&cfg);
+  memcpy(out, &cfg, sizeof(cfg));
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +318,7 @@ static inline void lance_amx_stage_rows(uint8_t *dst,
 // `candidates` -- pointers to `dim` halfwords each; only the first `count` are
 //                 read. The vectors live wherever the storage put them; this
 //                 kernel owns the gather.
-// `count`      -- candidates carrying a real neighbor. **Precondition:
+// `count`      -- candidates carrying a real vector. **Precondition:
 //                 1 <= count <= 16**, rejected at the Rust boundary
 //                 (`dot_f16_batch_16`) rather than clamped here; a larger value
 //                 would run the gather off the end of a staging buffer.
@@ -297,20 +328,21 @@ static inline void lance_amx_stage_rows(uint8_t *dst,
 //
 // ## Why `count` rather than always 16
 //
-// The caller pads a partial beam-search flush up to 16 by repeating candidate 0
-// (see `flush_batch16!`), and partial flushes are the common case: in
-// steady-state beam search most of a node's neighbors are already visited.
-// Staging all 16 rows would copy that one vector 16 times -- 32 KB of stores at
-// dim 1024 to produce one useful distance. Only rows [0, count) are gathered
-// instead, so the copying scales with the neighbors actually found while the
-// tile work stays one fixed-cost pass. The padded rows still have to exist,
-// since a tile load reads 16 rows unconditionally; they are zeroed once per
-// call, and an all-zero A row yields a zero dot product.
+// The caller sweeps centroids 16 at a time, so when their count is not a
+// multiple of 16 the last group is short and it fills the spare slots by
+// repeating a row it already holds. Staging all 16 rows would copy that row an
+// extra 16 - count times; skipping them saves that much of a memcpy on at most
+// one group per sweep, so `count` buys far less here than it did for a caller
+// whose batches were usually partial. Only rows [0, count) are gathered, so the
+// copying scales with the vectors actually scored while the tile work stays one
+// fixed-cost pass. The padded rows still have to exist, since a tile load reads
+// 16 rows unconditionally; they are zeroed once per call, and an all-zero A row
+// yields a zero dot product.
 //
 // ## Why the gather is here and not in the caller
 //
-// A tile load reads 16 rows at one fixed stride from one base pointer, and the
-// 16 candidates of a beam-search flush are 16 unrelated addresses, so their
+// A tile load reads 16 rows at one fixed stride from one base pointer, and no
+// stride is guaranteed between this kernel's 16 candidate pointers, so their
 // bytes have to be brought together somewhere. Doing it in the caller means
 // copying 16 * dim * 2 bytes -- 24 KB at dim 768, 32 KB at dim 1024 -- and every
 // one of those bytes has to land before the first TDPFP16PS can issue. Against a
@@ -340,8 +372,7 @@ void lance_amx_dot_f16_batch_16(const uint16_t *query,
   const size_t full = blocks * SEARCH_K_BLOCK;  // dims they cover
 
   if (blocks > 0) {
-    lance_amx_tile_ensure(LANCE_AMX_CFG_SEARCH, SEARCH_TILES,
-                          LANCE_AMX_TILE_COUNT(SEARCH_TILES));
+    lance_amx_tile_ensure(SEARCH_TILES, LANCE_AMX_TILE_COUNT(SEARCH_TILES));
 
     // Two staging buffers, 16 rows x 192 bytes each. Double buffered so a
     // triple's gather can be issued a whole triple before the tile loads that
@@ -496,6 +527,10 @@ void lance_amx_dot_f16_batch_16(const uint16_t *query,
     }
 
     _tile_stored(SEARCH_TMM_C, out, 4);  // 16 fp32, row stride 4 bytes
+    // Last tile op in this call; the tail below is scalar. Hands the tile unit
+    // back so an interleaved AMX user on this thread cannot be surprised by a
+    // configuration it did not ask for.
+    lance_amx_tile_done();
   } else {
     for (int i = 0; i < 16; i++) out[i] = 0.0f;
   }
@@ -513,6 +548,146 @@ void lance_amx_dot_f16_batch_16(const uint16_t *query,
         acc += _cvtsh_ss(row[d]) * _cvtsh_ss(query[d]);
       }
       out[i] += acc;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel: M x N GEMM (many vectors x many centroids)
+// ---------------------------------------------------------------------------
+
+// Tile roles for the 2x2-register-blocked GEMM. Two A tiles (32 vectors) and
+// two B tiles (32 centroids) feed four C accumulators, so one k-pass issues 4
+// TDPFP16PS against 4 tile loads -- the highest compute-per-load ratio the 8
+// physical tiles allow, and the reason all 8 are claimed here.
+#define GEMM_TMM_C00 0  // 16 vectors x 16 centroids, fp32
+#define GEMM_TMM_C01 1
+#define GEMM_TMM_C10 2
+#define GEMM_TMM_C11 3
+#define GEMM_TMM_A0 4  // 16 vector rows x 32 fp16 dims
+#define GEMM_TMM_A1 5
+#define GEMM_TMM_B0 6  // 32 dims x 16 centroids, VNNI-interleaved
+#define GEMM_TMM_B1 7
+
+// All eight at the architectural maximum (16 rows x 64 bytes = 1 KB), which is
+// exactly the 8 KB of tile state AMX provides.
+static const lance_amx_tile_spec GEMM_TILES[] = {
+    {GEMM_TMM_C00, 16, 64}, {GEMM_TMM_C01, 16, 64}, {GEMM_TMM_C10, 16, 64},
+    {GEMM_TMM_C11, 16, 64}, {GEMM_TMM_A0, 16, 64},  {GEMM_TMM_A1, 16, 64},
+    {GEMM_TMM_B0, 16, 64},  {GEMM_TMM_B1, 16, 64},
+};
+
+// Halfwords per packed B block: 16 tile rows x 32 halfwords per row.
+#define GEMM_B_BLOCK 512
+
+// out[i*out_stride + j] = sum_{d in 0..dim} f32(data[i*data_stride + d]) *
+//                                           f32(centroids[j*dim + d]).
+//
+// `data`        -- [m, dim] row-major fp16 bit patterns, rows `data_stride`
+//                  halfwords apart (`data_stride >= dim`).
+// `m`           -- number of vectors; **must be a multiple of 32**.
+// `packed_b`    -- centroids pre-interleaved by `pack_centroids_vnni` (see
+//                  `amx_fp16.rs`), holding only the floor(dim/32) whole
+//                  32-dim k-blocks.
+// `centroids`   -- the same [n, dim] row-major centroids `packed_b` was built
+//                  from. Read only for the `dim % 32` tail dims, which are not
+//                  worth a tile pass and so are never packed; still required
+//                  when dim % 32 == 0, where it goes unread.
+// `n`           -- number of centroids; **must be a multiple of 32**.
+// `dim`         -- vector dimension; any value, the tail runs scalar.
+// `out`         -- [m, n] row-major fp32, rows `out_stride` floats apart
+//                  (`out_stride >= n`).
+//
+// The m and n multiple-of-32 requirements are preconditions, not something this
+// kernel checks or works around: they let the register-blocked loop run with no
+// edge cases, and the Rust caller is the layer that knows how to pad or split.
+//
+// The k dimension carries no such requirement. TDPFP16PS accumulation rounds
+// differently from a sequential scalar loop, so results match an f32-accumulated
+// reference to fp16 precision rather than bit-exactly -- same contract as
+// `lance_amx_dot_f16_batch_16`.
+//
+// B's VNNI interleave is what makes A loadable straight out of `data`: with
+//   packed_b[((kb*(n/16) + jb)*512) + k*32 + nn*2 + p]
+//       == centroids[(jb*16 + nn)*dim + kb*32 + 2*k + p]
+// TDPFP16PS's b.row[k].fp16[2*nn+p] lands on centroid (jb*16+nn) dim
+// (kb*32+2*k+p), pairing it with a.row[mm].fp16[2*k+p] = the same dim of vector
+// (i+mm). k-blocks are the outer index so one k-pass reads the two B tiles it
+// needs from adjacent memory.
+void lance_amx_dot_f16_gemm(const uint16_t *data, size_t m, size_t data_stride,
+                            const uint16_t *packed_b, const uint16_t *centroids,
+                            size_t n, size_t dim, float *out,
+                            size_t out_stride) {
+  const size_t full = (dim / 32) * 32;  // dims covered by full 32-wide passes
+
+  if (full > 0) {
+    lance_amx_tile_ensure(GEMM_TILES, LANCE_AMX_TILE_COUNT(GEMM_TILES));
+
+    const size_t a_stride_bytes = data_stride * sizeof(uint16_t);
+    const size_t c_stride_bytes = out_stride * sizeof(float);
+    const size_t b_blocks_per_k = n / 16;
+
+    for (size_t i = 0; i < m; i += 32) {
+      const uint16_t *a0 = data + i * data_stride;
+      const uint16_t *a1 = a0 + 16 * data_stride;
+      float *c0 = out + i * out_stride;
+      float *c1 = c0 + 16 * out_stride;
+
+      for (size_t j = 0; j < n; j += 32) {
+        _tile_zero(GEMM_TMM_C00);
+        _tile_zero(GEMM_TMM_C01);
+        _tile_zero(GEMM_TMM_C10);
+        _tile_zero(GEMM_TMM_C11);
+
+        for (size_t kbase = 0; kbase < full; kbase += 32) {
+          // The B tiles for centroid blocks j/16 and j/16+1 are adjacent
+          // because jb is the inner index of the packed layout.
+          const uint16_t *b =
+              packed_b + ((kbase / 32) * b_blocks_per_k + j / 16) * GEMM_B_BLOCK;
+          _tile_loadd(GEMM_TMM_A0, a0 + kbase, a_stride_bytes);
+          _tile_loadd(GEMM_TMM_A1, a1 + kbase, a_stride_bytes);
+          _tile_loadd(GEMM_TMM_B0, b, 64);
+          _tile_loadd(GEMM_TMM_B1, b + GEMM_B_BLOCK, 64);
+          _tile_dpfp16ps(GEMM_TMM_C00, GEMM_TMM_A0, GEMM_TMM_B0);
+          _tile_dpfp16ps(GEMM_TMM_C01, GEMM_TMM_A0, GEMM_TMM_B1);
+          _tile_dpfp16ps(GEMM_TMM_C10, GEMM_TMM_A1, GEMM_TMM_B0);
+          _tile_dpfp16ps(GEMM_TMM_C11, GEMM_TMM_A1, GEMM_TMM_B1);
+        }
+
+        _tile_stored(GEMM_TMM_C00, c0 + j, c_stride_bytes);
+        _tile_stored(GEMM_TMM_C01, c0 + j + 16, c_stride_bytes);
+        _tile_stored(GEMM_TMM_C10, c1 + j, c_stride_bytes);
+        _tile_stored(GEMM_TMM_C11, c1 + j + 16, c_stride_bytes);
+      }
+    }
+    // Last tile op in this call; the tail below is scalar. One LDTILECFG plus
+    // one TILERELEASE against an m x n GEMM is why the per-call reconfiguration
+    // the file header argues for costs this kernel nothing.
+    lance_amx_tile_done();
+  } else {
+    // dim < 32: no tile ever stores to `out`, so the scalar tail below has to
+    // accumulate onto a known-zero destination rather than whatever was there.
+    for (size_t i = 0; i < m; i++) {
+      memset(out + i * out_stride, 0, n * sizeof(float));
+    }
+  }
+
+  const size_t tail = dim - full;
+  if (tail > 0) {
+    for (size_t i = 0; i < m; i++) {
+      // Widen this vector's tail once per row instead of once per (row,
+      // centroid) pair; `tail` is at most 31 so the buffer is a fixed 32.
+      float vec_tail[32];
+      const uint16_t *row = data + i * data_stride + full;
+      for (size_t d = 0; d < tail; d++) vec_tail[d] = _cvtsh_ss(row[d]);
+
+      float *out_row = out + i * out_stride;
+      for (size_t j = 0; j < n; j++) {
+        const uint16_t *cent = centroids + j * dim + full;
+        float acc = 0.0f;
+        for (size_t d = 0; d < tail; d++) acc += vec_tail[d] * _cvtsh_ss(cent[d]);
+        out_row[j] += acc;
+      }
     }
   }
 }
@@ -536,6 +711,10 @@ int lance_amx_tilecfg_image(int cfg_kind, uint8_t *out) {
     case LANCE_AMX_CFG_SEARCH:
       specs = SEARCH_TILES;
       n = LANCE_AMX_TILE_COUNT(SEARCH_TILES);
+      break;
+    case LANCE_AMX_CFG_GEMM:
+      specs = GEMM_TILES;
+      n = LANCE_AMX_TILE_COUNT(GEMM_TILES);
       break;
     default:
       return -1;

@@ -33,18 +33,18 @@ import pyarrow as pa
 from lance_namespace import LanceNamespace
 
 from .._arrow.bf16 import BFloat16Array
-from ..commit import CommitLock
-from ..dataset import (
+from .._dataset.index import Index
+from .._dataset.merge_insert import MergeInsertAnalysis
+from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.stats import DataStatistics
+from .._dataset.transaction import (
     AlterColumn,
-    Branch,
     ExecuteResult,
-    Index,
     LanceOperation,
-    Tag,
     Transaction,
     UpdateResult,
-    Version,
 )
+from ..commit import CommitLock
 from ..fragment import (
     DataFile,
     FragmentMetadata,
@@ -53,6 +53,7 @@ from ..progress import FragmentWriteProgress as FragmentWriteProgress
 from ..progress import IndexProgress as IndexProgress
 from ..types import ReaderLike as ReaderLike
 from ..udf import BatchUDF as BatchUDF
+from .bitmap import Bitmap as Bitmap
 from .debug import format_fragment as format_fragment
 from .debug import format_manifest as format_manifest
 from .debug import format_schema as format_schema
@@ -63,9 +64,15 @@ from .fragment import (
 from .fragment import (
     RowIdMeta as RowIdMeta,
 )
+from .fragment import (
+    RowIdSequence as RowIdSequence,
+)
 from .indices import IndexDescription as IndexDescription
+from .indices import IndexLabelStatistics as IndexLabelStatistics
+from .indices import IndexNGramStatistics as IndexNGramStatistics
+from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
-from .lance import PySearchFilter
+from .indices import IndexTermStatistics as IndexTermStatistics
 from .optimize import (
     Compaction as Compaction,
 )
@@ -77,6 +84,21 @@ from .optimize import (
 )
 from .optimize import (
     CompactionTask as CompactionTask,
+)
+from .optimize import (
+    IndexSegmentResult as IndexSegmentResult,
+)
+from .optimize import (
+    OptimizeIndexMerge as OptimizeIndexMerge,
+)
+from .optimize import (
+    OptimizeIndexTask as OptimizeIndexTask,
+)
+from .optimize import (
+    OptimizeIndices as OptimizeIndices,
+)
+from .optimize import (
+    OptimizeIndicesPlan as OptimizeIndicesPlan,
 )
 from .optimize import (
     RewriteResult as RewriteResult,
@@ -104,7 +126,56 @@ class MetricDescription:
 
 def register_lance_metrics_recorder() -> bool: ...
 def lance_metrics_catalog() -> List[MetricDescription]: ...
-def snapshot_lance_metrics() -> List[MetricPoint]: ...
+def snapshot_lance_metrics(refresh_heap: bool = True) -> List[MetricPoint]: ...
+def set_memory_observation(enabled: bool) -> None: ...
+
+class FtsToken:
+    text: str
+    position: int
+    def __repr__(self) -> str: ...
+
+class InsertedRowsFilter:
+    @property
+    def field_ids(self) -> List[int]: ...
+    @property
+    def kind(self) -> Literal["exact", "bloom"]: ...
+    @property
+    def payload(self) -> bytes: ...
+    @property
+    def number_of_items(self) -> Optional[int]: ...
+    @property
+    def probability(self) -> Optional[float]: ...
+    def might_contain(
+        self, values: Union[pa.Array, pa.RecordBatch, pa.Table]
+    ) -> List[bool]: ...
+
+def tokenize(
+    query: str,
+    *,
+    analyzer: Optional[Literal["text", "code"]] = None,
+    base_tokenizer: Optional[str] = None,
+    language: Optional[str] = None,
+    max_token_length: Optional[int] = 40,
+    lower_case: Optional[bool] = None,
+    stem: Optional[bool] = None,
+    remove_stop_words: Optional[bool] = None,
+    custom_stop_words: Optional[List[str]] = None,
+    ascii_folding: Optional[bool] = None,
+    min_ngram_length: Optional[int] = None,
+    max_ngram_length: Optional[int] = None,
+    prefix_only: Optional[bool] = None,
+    split_identifiers: Optional[bool] = None,
+    split_on_numerics: Optional[bool] = None,
+    preserve_original: Optional[bool] = None,
+    index_operators: Optional[bool] = None,
+) -> List[FtsToken]:
+    """Tokenize an FTS query without an index.
+
+    ``max_token_length`` is an exclusive limit in UTF-8 bytes, not characters.
+    Tokens of this length or longer are removed. It defaults to 40; pass
+    ``None`` to disable the limit.
+    """
+    ...
 
 class CleanupStats:
     bytes_removed: int
@@ -113,6 +184,18 @@ class CleanupStats:
     transaction_files_removed: int
     index_files_removed: int
     deletion_files_removed: int
+    failed_deletes: int
+
+class ExpireVersionsStats:
+    versions_removed: int
+    versions_retained: int
+    bytes_removed: int
+    failed_deletes: int
+
+class ExpireVersionsPlan:
+    versions: List[int]
+    stats: ExpireVersionsStats
+    tagged_but_kept: List[int]
 
 class CleanupCandidateFile:
     path: str
@@ -133,6 +216,9 @@ class CleanupExplanation:
     candidate_file_limit: int
     referenced_branches: List[CleanupReferencedBranch]
     warnings: List[str]
+
+class FragmentAddColumnsCleanup:
+    def cleanup(self) -> None: ...
 
 class LanceFileWriteSummary:
     num_rows: int
@@ -171,10 +257,33 @@ class PackedBlobWriter:
     def write_blob(self, data: bytes) -> None: ...
     def write_blobs(
         self,
-        payloads: Union[pa.BinaryArray, pa.LargeBinaryArray, pa.ChunkedArray],
+        payloads: Union[
+            pa.BinaryArray,
+            pa.LargeBinaryArray,
+            pa.BinaryViewArray,
+            pa.FixedSizeBinaryArray,
+            pa.ChunkedArray,
+        ],
     ) -> None: ...
     def finish(self) -> List[BlobDescriptor]: ...
     def finish_array(self, field_name: str) -> pa.StructArray: ...
+
+class ManagedBlobWriter:
+    @property
+    def path(self) -> str: ...
+    def write_blob(self, data: bytes) -> None: ...
+    def write_blobs(
+        self,
+        payloads: Union[
+            pa.BinaryArray,
+            pa.LargeBinaryArray,
+            pa.BinaryViewArray,
+            pa.FixedSizeBinaryArray,
+            pa.ChunkedArray,
+        ],
+    ) -> None: ...
+    def finish(self) -> List[BlobDescriptor]: ...
+    def finish_column(self, field_name: str) -> tuple[pa.Field, pa.StructArray]: ...
 
 class DedicatedBlobWriter:
     @property
@@ -192,6 +301,9 @@ class BlobDescriptorArrayBuilder:
         self, blob_id: int, offsets: List[int], sizes: List[int]
     ) -> None: ...
     def append_dedicated(self, blob_id: int, size: int) -> None: ...
+    def append_managed(
+        self, uri: str, offset: int, size: int, *, base_id: Optional[int] = None
+    ) -> None: ...
     def append(self, value: BlobDescriptor) -> None: ...
     def extend(self, values: List[BlobDescriptor]) -> None: ...
     def append_inline(self, data: bytes) -> None: ...
@@ -205,6 +317,8 @@ class LanceFileSession:
         storage_options: Optional[Dict[str, str]] = None,
         namespace_client: Optional[LanceNamespace] = None,
         table_id: Optional[List[str]] = None,
+        *,
+        session: Optional[_Session] = None,
     ): ...
     def open_reader(
         self, path: str, columns: Optional[List[str]] = None
@@ -218,6 +332,9 @@ class LanceFileSession:
         keep_original_array: Optional[bool] = None,
         max_page_bytes: Optional[int] = None,
     ) -> LanceFileWriter: ...
+    def open_managed_blob_writer(
+        self, *, base_id: Optional[int] = None
+    ) -> ManagedBlobWriter: ...
     def open_packed_blob_writer(self, path: str, blob_id: int) -> PackedBlobWriter: ...
     def open_dedicated_blob_writer(
         self, path: str, blob_id: int
@@ -228,6 +345,7 @@ class LanceFileSession:
         self, path: Optional[str] = None
     ) -> tuple[List[str], List[str]]: ...
     def read_range(self, path: str, offset: int, length: int) -> bytes: ...
+    def size(self, path: str) -> int: ...
     def delete_file(self, path: str) -> None: ...
     def upload_file(self, local_path: str, remote_path: str) -> None: ...
     def download_file(self, remote_path: str, local_path: str) -> None: ...
@@ -240,6 +358,7 @@ class LanceFileReader:
         namespace_client: Optional[LanceNamespace],
         table_id: Optional[List[str]],
         columns: Optional[List[str]] = None,
+        session: Optional[_Session] = None,
     ): ...
     def read_all(
         self, batch_size: int, batch_readahead: int
@@ -303,6 +422,37 @@ class _Session:
         ...
     def size_bytes(self) -> int: ...
     def index_cache_size_bytes(self) -> int: ...
+    def cache_diagnostics(
+        self, refresh: bool = False, by_type: bool = False
+    ) -> Dict[str, Dict[str, Any]]:
+        """Inspect lifetime activity and backend accounting for both caches.
+
+        The top-level keys are ``index`` and ``metadata``. Each value contains
+        ``activity``, ``backend``, and ``utilization``. Unsupported backend
+        measurements, unknown capacities, and utilization for zero capacity are
+        represented by ``None``. Setting ``refresh`` requests backend maintenance
+        before sampling. Setting ``by_type`` scans resident entries and adds a
+        ``by_type`` dictionary with bounded activity and approximate occupancy.
+        Either option may be more expensive.
+        """
+        ...
+    def set_index_cache_capacity(self, capacity_bytes: int) -> None: ...
+    def set_metadata_cache_capacity(self, capacity_bytes: int) -> None: ...
+
+def read_blob_files(
+    blob_files: List[Optional[LanceBlobFile]],
+    *,
+    io_parallelism: Optional[int] = None,
+    io_buffer_size: Optional[int] = None,
+    preserve_order: Optional[bool] = None,
+) -> List[Tuple[int, Optional[bytes]]]: ...
+def read_blob_file_ranges(
+    requests: List[Tuple[Optional[LanceBlobFile], int, int]],
+    *,
+    io_parallelism: Optional[int] = None,
+    io_buffer_size: Optional[int] = None,
+    preserve_order: Optional[bool] = None,
+) -> List[Tuple[int, Optional[bytes]]]: ...
 
 class LanceBlobFile:
     def close(self): ...
@@ -311,7 +461,11 @@ class LanceBlobFile:
     def tell(self) -> int: ...
     def size(self) -> int: ...
     def readall(self) -> bytes: ...
+    def read_range(self, offset: int, length: int) -> bytes: ...
+    def read_ranges(self, ranges: List[Tuple[int, int]]) -> List[bytes]: ...
     def read_into(self, b: bytearray) -> int: ...
+    def set_buffer_size(self, buffer_size: int) -> None: ...
+    def _range_submission_count(self) -> int: ...
 
 class _Dataset:
     @property
@@ -330,6 +484,22 @@ class _Dataset:
         index_cache_size_bytes: Optional[int] = None,
         **kwargs,
     ): ...
+    def _with_read_params(
+        self, read_params: Optional[Dict[str, Any]] = None
+    ) -> _Dataset: ...
+    def _reconfigure(
+        self,
+        block_size: Optional[int] = None,
+        index_cache_size_bytes: Optional[int] = None,
+        metadata_cache_size_bytes: Optional[int] = None,
+        commit_lock: Optional[CommitLock] = None,
+        session: Optional[_Session] = None,
+        namespace_client: Optional[Any] = None,
+        table_id: Optional[List[str]] = None,
+        namespace_client_managed_versioning: bool = False,
+        base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        storage_options: Optional[Dict[str, str]] = None,
+    ) -> _Dataset: ...
     @property
     def schema(self) -> pa.Schema: ...
     @property
@@ -341,7 +511,41 @@ class _Dataset:
     @property
     def has_stable_row_ids(self) -> bool: ...
     def index_statistics(self, index_name: str) -> str: ...
+    def index_scan_statistics(
+        self,
+        index_name: str,
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
+    ) -> IndexScanStatistics: ...
+    def index_scan_statistics_many(
+        self,
+        index_names: Sequence[str],
+        *,
+        include_segment_stats: bool = False,
+        resolve_data_file_sizes: bool = False,
+        include_scalar_stats: bool = False,
+        include_fts_stats: bool = False,
+        include_hnsw_stats: bool = False,
+        include_partition_bytes: bool = False,
+        include_coverage_gaps: bool = False,
+    ) -> list[IndexScanStatistics]: ...
+    def index_term_statistics(
+        self, index_name: str, terms: Sequence[str]
+    ) -> list[IndexTermStatistics]: ...
+    def index_label_statistics(
+        self, index_name: str, labels: Sequence[Any]
+    ) -> list[IndexLabelStatistics]: ...
+    def index_ngram_statistics(
+        self, index_name: str, ngrams: Sequence[str]
+    ) -> list[IndexNGramStatistics]: ...
     def serialized_manifest(self) -> bytes: ...
+    def base_paths(self) -> Dict[int, DatasetBasePath]: ...
     def describe_indices(self) -> List[IndexDescription]: ...
     def remap_row_addrs(self, addrs: pa.Array) -> Optional[pa.Array]: ...
     def scanner(
@@ -370,12 +574,18 @@ class _Dataset:
         late_materialization: Optional[bool | List[str]] = None,
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
         include_deleted_rows: Optional[bool] = None,
         scan_stats_callback: Optional[Callable[[Any], None]] = None,
         strict_batch_size: Optional[bool] = None,
         order_by: Optional[List[Any]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         substrait_aggregate: Optional[bytes] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
+        minhash_query: Optional[Dict[str, str]] = None,
+        ordered_results: Optional[bool] = None,
+        ordered_index: Optional[str] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -383,6 +593,7 @@ class _Dataset:
         row_indices: List[int],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        io_parallelism: Optional[int] = None,
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
@@ -442,15 +653,27 @@ class _Dataset:
     ) -> pa.RecordBatchReader: ...
     def alter_columns(self, alterations: List[AlterColumn]): ...
     def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
-    def delete(self, predicate: str): ...
+    def delete(self, predicate: str | bytes): ...
     def update(
         self,
         updates: Dict[str, str],
-        predicate: Optional[str] = None,
+        predicate: Optional[str | bytes] = None,
+        conflict_retries: Optional[int] = None,
+        retry_timeout: Optional[timedelta] = None,
+        data_storage_version: Optional[str] = None,
     ) -> UpdateResult: ...
     def count_deleted_rows(self) -> int: ...
-    def versions(self) -> List[Version]: ...
+    def column_layout_stats(self) -> List[Dict[str, Any]]: ...
+    def versions(
+        self,
+        offset: int = 0,
+        limit: Optional[int] = None,
+        descending: bool = False,
+    ) -> List[Version]: ...
+    def count_versions(self) -> int: ...
+    def version_refs(self) -> List[VersionRef]: ...
     def version(self) -> int: ...
+    def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
     def checkout_version(
         self, version: int | str | Tuple[Optional[str], Optional[int]]
@@ -463,6 +686,7 @@ class _Dataset:
         storage_options: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
     def restore(self): ...
+    def restore_from(self, expected_latest_version: int) -> None: ...
     def cleanup_old_versions(
         self,
         older_than_micros: Optional[int] = None,
@@ -470,6 +694,10 @@ class _Dataset:
         delete_unverified: Optional[bool] = None,
         error_if_tagged_old_versions: Optional[bool] = None,
         delete_rate_limit: Optional[int] = None,
+        versions: Optional[List[int]] = None,
+        delete_concurrency: Optional[int] = None,
+        keep_one_micros: Optional[Tuple[int, int]] = None,
+        policy_json: Optional[str] = None,
     ) -> CleanupStats: ...
     def explain_cleanup_old_versions(
         self,
@@ -478,18 +706,24 @@ class _Dataset:
         delete_unverified: Optional[bool] = None,
         error_if_tagged_old_versions: Optional[bool] = None,
         delete_rate_limit: Optional[int] = None,
+        versions: Optional[List[int]] = None,
         include_files: bool = False,
         max_files: int = 1000,
+        keep_one_micros: Optional[Tuple[int, int]] = None,
+        policy_json: Optional[str] = None,
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
+    def get_tag(self, tag: str) -> Tag: ...
     def tags(self) -> Dict[str, Tag]: ...
     def tags_ordered(self, order: Optional[str]) -> List[Tuple[str, Tag]]: ...
     def create_tag(
         self,
         tag: str,
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
-    ) -> Tag: ...
+        *,
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> None: ...
     def delete_tag(self, tag: str): ...
     def update_tag(
         self,
@@ -509,7 +743,8 @@ class _Dataset:
         branch: str,
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
-        **kwargs,
+        *,
+        metadata: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
     def delete_branch(self, branch: str) -> None: ...
     def replace_branch_metadata(
@@ -518,6 +753,7 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
+    def cleanup_frag_reuse_index(self) -> None: ...
     def create_index(
         self,
         columns: List[str],
@@ -547,8 +783,12 @@ class _Dataset:
         self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
     ) -> None: ...
     def count_fragments(self) -> int: ...
+    def fragment_ids(self, filter: Optional[Union[str, bytes]] = None) -> Bitmap: ...
     def num_small_files(self, max_rows_per_group: int) -> int: ...
-    def get_fragments(self) -> List[_Fragment]: ...
+    def data_stats(self, *, include_blob_objects: bool = False) -> DataStatistics: ...
+    def get_fragments(
+        self, filter: Optional[Union[str, bytes]] = None
+    ) -> List[_Fragment]: ...
     def get_fragment(self, fragment_id: int) -> Optional[_Fragment]: ...
     def index_cache_entry_count(self) -> int: ...
     def index_cache_hit_rate(self) -> float: ...
@@ -586,6 +826,8 @@ class _Dataset:
     ) -> Tuple[_Dataset, Transaction]: ...
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
+    def migrate_to_stable_row_ids(self) -> None: ...
+    def migrate_to_non_reusable_field_ids(self) -> None: ...
     def drop_columns(self, columns: List[str]): ...
     def add_columns_from_reader(
         self, reader: pa.RecordBatchReader, batch_size: Optional[int] = None
@@ -601,6 +843,24 @@ class _Dataset:
     def get_transactions(
         self, recent_transactions=10
     ) -> List[Optional[Transaction]]: ...
+    def find_duplicate_pairs(
+        self,
+        column: str,
+        distance_threshold: float,
+        *,
+        memory_limit: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+    ) -> pa.RecordBatchReader: ...
+    def find_duplicate_pairs_in_partition(
+        self,
+        column: str,
+        segment_id: str,
+        partition_id: int,
+        distance_threshold: float,
+        *,
+        memory_limit: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+    ) -> pa.RecordBatchReader: ...
     def hamming_clustering_for_ivf_partition(
         self,
         index_name: str,
@@ -629,17 +889,39 @@ class _Dataset:
     ) -> pa.RecordBatchReader: ...
 
 class _MergeInsertBuilder:
+    def _analyze_plan_report_dataset(self, source: _Dataset) -> MergeInsertAnalysis: ...
+    def _analyze_plan_report_replayable(
+        self, schema: pa.Schema, factory: Callable[[], pa.RecordBatchReader]
+    ) -> MergeInsertAnalysis: ...
+    def _analyze_plan_report(
+        self, new_data: pa.RecordBatchReader, is_materialized: bool
+    ) -> MergeInsertAnalysis: ...
     def __init__(self, dataset: _Dataset, on: str | Iterable[str]): ...
     def when_matched_update_all(self, condition: Optional[str] = None) -> Self: ...
     def when_matched_fail(self) -> Self: ...
     def when_not_matched_insert_all(self) -> Self: ...
     def when_not_matched_by_source_delete(self, expr: Optional[str] = None) -> Self: ...
+    def write_mode(
+        self, mode: Literal["auto", "rewrite_rows", "rewrite_columns"]
+    ) -> Self: ...
+    def data_storage_version(self, version: str) -> Self: ...
     def target_bases(self, bases: list[str]) -> Self: ...
     def target_all_bases(self, include_primary: bool = True) -> Self: ...
     def execute(self, new_data: pa.RecordBatchReader) -> ExecuteResult: ...
     def execute_batches(self, new_data: pa.RecordBatchReader) -> ExecuteResult: ...
+    def execute_dataset(self, source: _Dataset) -> ExecuteResult: ...
+    def analyze_plan_dataset(self, source: _Dataset) -> str: ...
+    def execute_replayable(
+        self, schema: pa.Schema, factory: Callable[[], pa.RecordBatchReader]
+    ) -> ExecuteResult: ...
+    def analyze_plan_replayable(
+        self, schema: pa.Schema, factory: Callable[[], pa.RecordBatchReader]
+    ) -> str: ...
     def execute_uncommitted(
         self, new_data: pa.RecordBatchReader
+    ) -> tuple[Transaction, ExecuteResult]: ...
+    def execute_uncommitted_dataset(
+        self, source: _Dataset
     ) -> tuple[Transaction, ExecuteResult]: ...
     def execute_uncommitted_batches(
         self, new_data: pa.RecordBatchReader
@@ -651,7 +933,12 @@ class _Scanner:
     def explain_plan(self, verbose: bool) -> str: ...
     def analyze_plan(self, count_rows: bool = False) -> str: ...
     def count_rows(self) -> int: ...
-    def to_pyarrow(self) -> pa.RecordBatchReader: ...
+    def without_pagination_and_ordering(self) -> _Scanner: ...
+    def take_sorted_positions(
+        self, positions: list[int]
+    ) -> tuple[list[pa.RecordBatch], int]: ...
+    def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
+    def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
     @staticmethod
@@ -688,18 +975,45 @@ class _Fragment:
         batch_readahead: Optional[int] = None,
         blob_handling: Optional[str] = None,
         order_by: Optional[List[Any]] = None,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+        io_buffer_size: Optional[int] = None,
+        late_materialization: Optional[bool | List[str]] = None,
+        include_deleted_rows: Optional[bool] = None,
+        batch_size_bytes: Optional[int] = None,
+        strict_batch_size: Optional[bool] = None,
+        substrait_filter: Optional[bytes] = None,
+        scan_stats_callback: Optional[Callable[[Any], None]] = None,
     ) -> _Scanner: ...
     def add_columns_from_reader(
         self,
         reader: ReaderLike,
         batch_size: Optional[int],
     ) -> Tuple[FragmentMetadata, LanceSchema]: ...
+    def add_columns_from_reader_with_cleanup(
+        self,
+        reader: ReaderLike,
+        batch_size: Optional[int] = None,
+    ) -> Tuple[FragmentMetadata, LanceSchema, FragmentAddColumnsCleanup]: ...
     def add_columns(
         self,
         transforms: Dict[str, str] | BatchUDF | ReaderLike,
         read_columns: Optional[List[str]],
         batch_size: Optional[int],
     ) -> Tuple[FragmentMetadata, LanceSchema]: ...
+    def add_columns_with_cleanup(
+        self,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
+        read_columns: Optional[List[str]] = None,
+        batch_size: Optional[int] = None,
+    ) -> Tuple[FragmentMetadata, LanceSchema, FragmentAddColumnsCleanup]: ...
+    def update_columns_from_stream(
+        self,
+        reader: pa.RecordBatchReader,
+        batch_size: Optional[int] = None,
+        with_offsets: bool = False,
+    ) -> Tuple[FragmentMetadata, List[int], Optional[bytes]]: ...
+    def write_overlay(self, columns: List[str]) -> _OverlayWriter: ...
     def delete(self, predicate: str) -> Optional[_Fragment]: ...
     def delete_rows(self, offsets: List[int]) -> Optional[_Fragment]: ...
     def schema(self) -> pa.Schema: ...
@@ -709,6 +1023,12 @@ class _Fragment:
     def physical_rows(self) -> int: ...
     @property
     def num_deletions(self) -> int: ...
+    def validate(self) -> None: ...
+
+class _OverlayWriter:
+    def write_batch(self, batch: pa.RecordBatch) -> None: ...
+    def finish(self) -> Optional[LanceOperation.DataOverlayGroup]: ...
+    def abort(self) -> None: ...
 
 def iops_counter() -> int: ...
 def bytes_read_counter() -> int: ...
@@ -735,6 +1055,7 @@ def _write_fragments(
     base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     external_blob_mode: Literal["reference", "ingest"] = "reference",
     allow_external_blob_outside_bases: bool = False,
+    session: Optional[_Session] = None,
 ): ...
 def _write_fragments_transaction(
     dataset_uri: str | Path | _Dataset,
@@ -755,6 +1076,7 @@ def _write_fragments_transaction(
     base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
     external_blob_mode: Literal["reference", "ingest"] = "reference",
     allow_external_blob_outside_bases: bool = False,
+    session: Optional[_Session] = None,
 ) -> Transaction: ...
 def _json_to_schema(schema_json: str) -> pa.Schema: ...
 def _schema_to_json(schema: pa.Schema) -> str: ...
@@ -780,14 +1102,16 @@ class _ShardSnapshot:
 
 class _ShardWriter:
     shard_id: str
-    def put(self, data: Any) -> None: ...
-    def delete(self, keys: Any) -> None: ...
+    def put(self, data: Any, *, max_bytes: int = ...) -> None: ...
+    def delete(self, keys: Any, *, max_bytes: int = ...) -> None: ...
     def close(self) -> None: ...
     def stats(self) -> Dict[str, Any]: ...
     def memtable_stats(self) -> Dict[str, Any]: ...
     def lsm_scanner(
-        self, shard_snapshots: Optional[List[_ShardSnapshot]] = None
+        self, shard_snapshots: List[_ShardSnapshot] = ...
     ) -> _LsmScanner: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool: ...
 
 class _LsmScanner:
     @staticmethod
@@ -796,11 +1120,13 @@ class _LsmScanner:
     ) -> _LsmScanner: ...
     def project(self, columns: List[str]) -> Self: ...
     def filter(self, expr: str) -> Self: ...
-    def limit(self, n: int, offset: Optional[int] = None) -> Self: ...
+    def full_text_search(self, query: PyFullTextQuery) -> Self: ...
+    def limit(self, n: Optional[int] = None, offset: Optional[int] = None) -> Self: ...
     def with_row_address(self) -> Self: ...
     def with_memtable_gen(self) -> Self: ...
     def to_batch(self) -> pa.RecordBatch: ...
     def to_batches(self) -> List[pa.RecordBatch]: ...
+    def to_reader(self) -> pa.RecordBatchReader: ...
     def count_rows(self) -> int: ...
 
 class _ExecutionPlan:
@@ -829,6 +1155,7 @@ class _LsmVectorSearchPlanner:
         vector_column: str,
         pk_columns: Optional[List[str]] = None,
         distance_type: Optional[str] = None,
+        filter: Optional[str] = None,
     ) -> None: ...
     def plan_search(
         self,
@@ -836,6 +1163,8 @@ class _LsmVectorSearchPlanner:
         k: int = 10,
         nprobes: int = 20,
         columns: Optional[List[str]] = None,
+        refine_base_table: bool = False,
+        overfetch_factor: float = 1.0,
     ) -> _ExecutionPlan: ...
 
 class _Hnsw:
@@ -905,6 +1234,21 @@ class PyFullTextQuery:
         boosts: Optional[List[float]] = None,
         operator: str = "OR",
     ) -> PyFullTextQuery: ...
+    @staticmethod
+    def combined_fields_query(
+        query: str,
+        columns: List[str],
+        boosts: Optional[List[float]] = None,
+        operator: str = "OR",
+    ) -> PyFullTextQuery: ...
+
+class PySearchFilter:
+    @staticmethod
+    def from_full_text_query(
+        query: PyFullTextQuery, index_name: Optional[str] = None
+    ) -> PySearchFilter: ...
+    @staticmethod
+    def from_vector_search_query(query: Dict[str, Any]) -> PySearchFilter: ...
 
 class ScanStatistics:
     """Statistics about a scan operation."""
@@ -943,6 +1287,11 @@ class ScanStatistics:
     all_counts: Dict[
         str, int
     ]  # Additional metrics for debugging purposes. Subject to change.
+    all_times: Dict[str, int]
+    """Additional debugging timings in nanoseconds. Keys are subject to change.
+
+    Nested and concurrent stages overlap; summing these values does not
+    reconstruct query wall time."""
 
 class DatasetBasePath:
     def __init__(
@@ -952,6 +1301,14 @@ class DatasetBasePath:
         is_dataset_root: bool = False,
         id: Optional[int] = None,
     ) -> None: ...
+    @property
+    def id(self) -> int: ...
+    @property
+    def name(self) -> Optional[str]: ...
+    @property
+    def path(self) -> str: ...
+    @property
+    def is_dataset_root(self) -> bool: ...
 
 __version__: str
 language_model_home: Callable[[], str]

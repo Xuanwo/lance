@@ -13,8 +13,10 @@
  */
 package org.lance;
 
+import org.lance.file.FileWriteOptions;
 import org.lance.fragment.FragmentMergeResult;
 import org.lance.fragment.FragmentUpdateResult;
+import org.lance.fragment.OverlayWriter;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.namespace.LanceNamespace;
@@ -28,6 +30,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -113,7 +116,9 @@ public class Fragment {
    *     returns a new fragment with the updated deletion vector.
    */
   public FragmentMetadata deleteRows(List<Integer> rowIndexes) {
-    return nativeDeleteRows(dataset, fragmentMetadata.getId(), rowIndexes);
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return nativeDeleteRows(dataset, fragmentMetadata.getId(), rowIndexes);
+    }
   }
 
   private static native FragmentMetadata nativeDeleteRows(
@@ -129,7 +134,9 @@ public class Fragment {
    * @return row counts in this Fragment
    */
   public int countRows() {
-    return countRowsNative(dataset, fragmentMetadata.getId());
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return countRowsNative(dataset, fragmentMetadata.getId());
+    }
   }
 
   /**
@@ -153,8 +160,10 @@ public class Fragment {
    * @return the fragment metadata and new schema.
    */
   public FragmentMergeResult mergeColumns(ArrowArrayStream stream, String leftOn, String rightOn) {
-    return nativeMergeColumns(
-        dataset, fragmentMetadata.getId(), stream.memoryAddress(), leftOn, rightOn);
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return nativeMergeColumns(
+          dataset, fragmentMetadata.getId(), stream.memoryAddress(), leftOn, rightOn);
+    }
   }
 
   private native FragmentMergeResult nativeMergeColumns(
@@ -186,8 +195,28 @@ public class Fragment {
    */
   public FragmentUpdateResult updateColumns(
       ArrowArrayStream stream, String leftOn, String rightOn) {
-    return nativeUpdateColumns(
-        dataset, fragmentMetadata.getId(), stream.memoryAddress(), leftOn, rightOn);
+    return updateColumns(stream, leftOn, rightOn, false);
+  }
+
+  /**
+   * Same as {@link #updateColumns(ArrowArrayStream, String, String)}, optionally skipping nulls in
+   * the new data.
+   *
+   * @param stream the input data stream
+   * @param leftOn column name of current fragment to be joined on.
+   * @param rightOn column name of new data to be joined on.
+   * @param skipNull if true, a null value in the new data keeps the existing value of the matched
+   *     row instead of overwriting it. Only top-level nulls are skipped: a non-null struct replaces
+   *     the old struct as a whole, including its null children. A row of new data whose columns
+   *     other than {@code rightOn} are all null changes nothing and is treated as unmatched.
+   * @return the fragment metadata.
+   */
+  public FragmentUpdateResult updateColumns(
+      ArrowArrayStream stream, String leftOn, String rightOn, boolean skipNull) {
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return nativeUpdateColumns(
+          dataset, fragmentMetadata.getId(), stream.memoryAddress(), leftOn, rightOn, skipNull);
+    }
   }
 
   public FragmentUpdateResult updateColumns(ArrowArrayStream stream) {
@@ -199,7 +228,100 @@ public class Fragment {
       long fragmentId,
       long arrowStreamMemoryAddress,
       String leftOn,
-      String rightOn);
+      String rightOn,
+      boolean skipNull);
+
+  /**
+   * Append new columns to this Fragment from a stream of new-column values. This is the
+   * fragment-level equivalent of {@link Dataset#addColumns(ArrowArrayStream, Optional)}: the stream
+   * is zipped positionally against the fragment, so it must contain exactly one row for every live
+   * (non-deleted) row of this fragment, in row address order, and only the new columns. A stream
+   * with too few or too many rows fails; use {@link #mergeColumns} for inputs that cover a subset
+   * of the rows.
+   *
+   * <p>Unlike {@link #mergeColumns}, the stream is never buffered in full, so it can backfill
+   * columns far larger than memory.
+   *
+   * <p>The returned Result will be further committed.
+   *
+   * @param stream the new column values, one row per live row in row address order
+   * @param batchSize read batch size for zipping, or empty for the default
+   * @return the fragment metadata and new schema
+   */
+  public FragmentMergeResult addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return nativeAddColumnsByReader(
+          dataset, fragmentMetadata.getId(), stream.memoryAddress(), batchSize);
+    }
+  }
+
+  private native FragmentMergeResult nativeAddColumnsByReader(
+      Dataset dataset, long fragmentId, long arrowStreamMemoryAddress, Optional<Long> batchSize);
+
+  /**
+   * Open a writer that stages new values for selected cells of this fragment.
+   *
+   * <p>Read {@code _rowaddr}, open the writer, and set the transaction's {@code readVersion} from
+   * the same dataset snapshot. If the {@link Dataset} instance is shared, keep it on that snapshot
+   * while capturing the read version and opening the scanner and writer.
+   *
+   * <p>Release builds require the {@code LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES} environment
+   * variable to be set to commit or read overlays.
+   *
+   * <p>This example sets up to ten values of an Int32 column named {@code value} to zero.
+   *
+   * <pre>{@code
+   * var columns = List.of("value");
+   * var scanOptions = new ScanOptions.Builder()
+   *     .columns(columns)
+   *     .withRowAddress(true)
+   *     .limit(10)
+   *     .build();
+   * var transaction = dataset.newTransactionBuilder(); // Captures the snapshot's read version.
+   * try (var scanner = fragment.newScan(scanOptions);
+   *     var writer = fragment.writeOverlay(columns);
+   *     var reader = scanner.scanBatches()) {
+   *   while (reader.loadNextBatch()) {
+   *     var batch = reader.getVectorSchemaRoot();
+   *     var source = (UInt8Vector) batch.getVector(MetadataColumns.ROWADDR);
+   *     try (var updates = VectorSchemaRoot.of(
+   *         new UInt8Vector(MetadataColumns.ROWADDR, dataset.allocator()),
+   *         new IntVector("value", dataset.allocator()))) {
+   *       updates.allocateNew();
+   *       var addresses = (UInt8Vector) updates.getVector(0);
+   *       var values = (IntVector) updates.getVector(1);
+   *       for (int row = 0; row < batch.getRowCount(); row++) {
+   *         addresses.setSafe(row, source.get(row));
+   *         values.setSafe(row, 0);
+   *       }
+   *       updates.setRowCount(batch.getRowCount());
+   *       writer.writeBatch(updates);
+   *     }
+   *   }
+   *   var group = writer.finish();
+   *   if (group.isPresent()) {
+   *     var operation = DataOverlay.builder().groups(List.of(group.get())).build();
+   *     try (var staged = transaction.operation(operation).build();
+   *         var committed = staged.commit()) {
+   *       // Read the committed overlay.
+   *     }
+   *   }
+   * }
+   * }</pre>
+   *
+   * @param columns existing top-level dataset columns the writer may update
+   * @return a writer for one overlay file
+   * @throws IOException if the staged file cannot be opened
+   */
+  public OverlayWriter writeOverlay(List<String> columns) throws IOException {
+    List<String> selectedColumns = List.copyOf(columns);
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return nativeWriteOverlay(dataset, fragmentMetadata.getId(), selectedColumns);
+    }
+  }
+
+  private static native OverlayWriter nativeWriteOverlay(
+      Dataset dataset, int fragmentId, List<String> columns) throws IOException;
 
   /**
    * Create a new fragment writer builder.
@@ -261,7 +383,7 @@ public class Fragment {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId) {
-    return create(datasetUri, allocator, root, params, namespaceClient, tableId, null);
+    return create(datasetUri, allocator, root, params, namespaceClient, tableId, null, null);
   }
 
   /** Create a fragment from the given arrow array and schema. */
@@ -272,11 +394,13 @@ public class Fragment {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      LanceSchema schema) {
+      LanceSchema schema,
+      Session session) {
     Preconditions.checkNotNull(datasetUri);
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(root);
     Preconditions.checkNotNull(params);
+    long sessionHandle = getSessionHandle(session);
     try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator)) {
       Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
@@ -301,7 +425,9 @@ public class Fragment {
               tableId,
               params.getAllowExternalBlobOutsideBases(),
               params.getBlobPackFileSizeThreshold(),
-              lanceSchema.memoryAddress());
+              params.getFileWriteOptions(),
+              lanceSchema.memoryAddress(),
+              sessionHandle);
         }
       }
       return createWithFfiArray(
@@ -322,7 +448,9 @@ public class Fragment {
           tableId,
           params.getAllowExternalBlobOutsideBases(),
           params.getBlobPackFileSizeThreshold(),
-          0L);
+          params.getFileWriteOptions(),
+          0L,
+          sessionHandle);
     }
   }
 
@@ -333,7 +461,7 @@ public class Fragment {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId) {
-    return create(datasetUri, null, stream, params, namespaceClient, tableId, null);
+    return create(datasetUri, null, stream, params, namespaceClient, tableId, null, null);
   }
 
   /** Create a fragment from the given arrow stream. */
@@ -344,10 +472,12 @@ public class Fragment {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      LanceSchema schema) {
+      LanceSchema schema,
+      Session session) {
     Preconditions.checkNotNull(datasetUri);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(params);
+    long sessionHandle = getSessionHandle(session);
     if (schema != null) {
       Preconditions.checkNotNull(allocator, "allocator is required with schema");
       try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
@@ -369,7 +499,9 @@ public class Fragment {
             tableId,
             params.getAllowExternalBlobOutsideBases(),
             params.getBlobPackFileSizeThreshold(),
-            lanceSchema.memoryAddress());
+            params.getFileWriteOptions(),
+            lanceSchema.memoryAddress(),
+            sessionHandle);
       }
     }
     return createWithFfiStream(
@@ -389,7 +521,17 @@ public class Fragment {
         tableId,
         params.getAllowExternalBlobOutsideBases(),
         params.getBlobPackFileSizeThreshold(),
-        0L);
+        params.getFileWriteOptions(),
+        0L,
+        sessionHandle);
+  }
+
+  /**
+   * Resolves the native handle of an optional session. A closed session has a zero handle and is
+   * treated as absent, matching how Dataset handles closed sessions.
+   */
+  private static long getSessionHandle(Session session) {
+    return session == null ? 0L : session.getNativeHandle();
   }
 
   /** Create a fragment from the given arrow array and schema. */
@@ -411,7 +553,9 @@ public class Fragment {
       List<String> tableId,
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
-      long schemaMemoryAddress);
+      FileWriteOptions fileWriteOptions,
+      long schemaMemoryAddress,
+      long sessionHandle);
 
   /** Create a fragment from the given arrow stream. */
   private static native List<FragmentMetadata> createWithFfiStream(
@@ -431,5 +575,7 @@ public class Fragment {
       List<String> tableId,
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
-      long schemaMemoryAddress);
+      FileWriteOptions fileWriteOptions,
+      long schemaMemoryAddress,
+      long sessionHandle);
 }

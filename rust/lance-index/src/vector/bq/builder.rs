@@ -22,10 +22,10 @@ use crate::vector::bq::storage::{
 };
 use crate::vector::bq::transform::{
     ADD_FACTORS_FIELD, ERROR_FACTORS_FIELD, EX_ADD_FACTORS_FIELD, EX_SCALE_FACTORS_FIELD,
-    SCALE_FACTORS_FIELD,
+    RabitRowFactors, SCALE_FACTORS_FIELD,
 };
 use crate::vector::bq::{
-    RQBuildParams, RQRotationType, rabit_binary_code_bytes, rabit_ex_bits,
+    RABIT_DEFAULT_NUM_BITS, RQBuildParams, RQRotationType, rabit_binary_code_bytes, rabit_ex_bits,
     rotation::{apply_fast_rotation, fast_rotation_signs_len, random_fast_rotation_signs},
     validate_rq_num_bits,
 };
@@ -33,7 +33,7 @@ use crate::vector::quantizer::{Quantization, Quantizer, QuantizerBuildParams};
 
 /// Build parameters for RabitQuantizer.
 ///
-/// num_bits: the number of bits per dimension.
+/// num_bits: the number of bits per dimension. Defaults to 5.
 pub struct RabitBuildParams {
     pub num_bits: u8,
     pub rotation_type: RQRotationType,
@@ -42,7 +42,7 @@ pub struct RabitBuildParams {
 impl Default for RabitBuildParams {
     fn default() -> Self {
         Self {
-            num_bits: 1,
+            num_bits: RABIT_DEFAULT_NUM_BITS,
             rotation_type: RQRotationType::default(),
         }
     }
@@ -63,13 +63,17 @@ pub struct RabitQuantizer {
 pub(crate) struct RabitQuantizedBatch {
     pub binary_codes: ArrayRef,
     pub ex_codes: Option<ArrayRef>,
+    #[cfg(test)]
     pub ex_res_dot_dists: Option<Vec<f32>>,
+    #[cfg(test)]
     pub rotated_residuals: Option<Vec<f32>>,
+    #[cfg(test)]
     pub ex_code_values: Option<Vec<u8>>,
 }
 
 #[inline]
-fn pack_sign_bits(codes: &mut [u8], rotated: &[f32]) {
+#[doc(hidden)]
+pub fn pack_sign_bits(codes: &mut [u8], rotated: &[f32]) {
     codes.fill(0);
     for (bit_idx, value) in rotated.iter().enumerate() {
         if value.is_sign_positive() {
@@ -81,7 +85,153 @@ fn pack_sign_bits(codes: &mut [u8], rotated: &[f32]) {
 const EX_QUANTIZATION_EPSILON: f32 = 1.0e-5;
 const EX_TIGHT_START: [f32; 9] = [0.0, 0.15, 0.20, 0.52, 0.59, 0.71, 0.75, 0.77, 0.81];
 
-fn best_ex_rescale_factor(abs_normalized: &[f32], ex_bits: u8) -> f32 {
+#[derive(Default)]
+struct ExQuantizationScratch {
+    abs_normalized: Vec<f32>,
+    current_codes: Vec<usize>,
+    thresholds: Vec<u64>,
+    radix: Vec<u64>,
+    comparison: Vec<(f32, usize)>,
+    offsets: Vec<usize>,
+}
+
+impl ExQuantizationScratch {
+    fn new(dim: usize, ex_bits: u8) -> Self {
+        if ex_bits == 0 {
+            return Self::default();
+        }
+        let max_code = (1usize << ex_bits) - 1;
+        // Only the tight search interval can emit events. Allow one extra
+        // transition per dimension for rounding at either interval boundary.
+        let events_per_dim =
+            (max_code as f64 * (1.0 - EX_TIGHT_START[ex_bits as usize] as f64)).ceil() as usize + 1;
+        let max_events = dim * events_per_dim.min(max_code);
+        // Growing buffers on workers can realloc blocks from another malloc
+        // arena. Allocate the known bounds once and reuse them across rows.
+        Self {
+            abs_normalized: Vec::with_capacity(dim),
+            current_codes: Vec::with_capacity(dim),
+            thresholds: Vec::with_capacity(max_events),
+            radix: Vec::with_capacity(max_events),
+            comparison: Vec::new(),
+            offsets: Vec::with_capacity(dim),
+        }
+    }
+}
+
+fn quantization_min_len(num_rows: usize) -> usize {
+    // Leave enough jobs for load balancing while bounding scratch creation.
+    // A fixed row minimum serializes small and trailing batches.
+    (num_rows / (rayon::current_num_threads() * 4)).max(1)
+}
+
+/// Sort packed `(positive_f32_bits, index)` values by their floating-point key.
+///
+/// All thresholds emitted by [`best_ex_rescale_factor_with_scratch`] are positive and finite,
+/// so their IEEE-754 bit patterns have the same order as the represented values.
+/// Four stable byte-wise passes avoid the comparison-heavy tuple sort on every
+/// vector while preserving the exact threshold order.
+fn radix_sort_positive_f32_indices(values: &mut [u64], scratch: &mut Vec<u64>) {
+    if values.len() < 2 {
+        return;
+    }
+
+    fn pass(source: &[u64], destination: &mut [u64], shift: u32) {
+        let mut offsets = [0usize; 256];
+        for &value in source {
+            offsets[((value >> shift) & 0xff) as usize] += 1;
+        }
+        let mut next_offset = 0;
+        for offset in &mut offsets {
+            let count = *offset;
+            *offset = next_offset;
+            next_offset += count;
+        }
+        for &value in source {
+            let bucket = ((value >> shift) & 0xff) as usize;
+            destination[offsets[bucket]] = value;
+            offsets[bucket] += 1;
+        }
+    }
+
+    scratch.resize(values.len(), 0);
+    pass(values, scratch, 32);
+    pass(scratch, values, 40);
+    pass(values, scratch, 48);
+    pass(scratch, values, 56);
+}
+
+/// Sort RQ threshold events without changing the existing equal-key behavior.
+///
+/// The quantizer updates its floating-point objective after every event, so the
+/// order chosen by the previous unstable comparison sort remains observable when
+/// thresholds tie. Radix sort the common unique-key case, but reconstruct the
+/// original event order and use the previous sort when duplicate keys are found.
+fn sort_ex_thresholds(
+    values: &mut [u64],
+    radix: &mut Vec<u64>,
+    comparison: &mut Vec<(f32, usize)>,
+    offsets: &mut Vec<usize>,
+    dim: usize,
+) {
+    radix_sort_positive_f32_indices(values, radix);
+    let has_duplicate_keys = values
+        .windows(2)
+        .any(|pair| pair[0] >> u32::BITS == pair[1] >> u32::BITS);
+    if !has_duplicate_keys {
+        return;
+    }
+
+    // Events were emitted by dimension, then increasing threshold. A stable
+    // counting scatter restores that order in linear time. Preserve the exact
+    // tuple type and comparison sort because its equal-key order is observable.
+    offsets.clear();
+    offsets.resize(dim, 0);
+    for &value in values.iter() {
+        offsets[value as u32 as usize] += 1;
+    }
+    let mut offset = 0;
+    for count in offsets.iter_mut() {
+        let next = offset + *count;
+        *count = offset;
+        offset = next;
+    }
+    // Allocate the fallback only when needed, but reserve the same event bound
+    // as radix scratch so later rows cannot repeatedly grow this buffer.
+    if comparison.capacity() < radix.capacity() {
+        comparison.reserve(radix.capacity() - comparison.len());
+    }
+    comparison.resize(values.len(), (0.0, 0));
+    for &value in values.iter() {
+        let idx = value as u32 as usize;
+        comparison[offsets[idx]] = (f32::from_bits((value >> u32::BITS) as u32), idx);
+        offsets[idx] += 1;
+    }
+    comparison.sort_unstable_by(|(left, _), (right, _)| left.total_cmp(right));
+    for (value, &(threshold, idx)) in values.iter_mut().zip(comparison.iter()) {
+        *value = ((threshold.to_bits() as u64) << u32::BITS) | idx as u64;
+    }
+}
+
+/// Select the native ex-code rescale factor for normalized magnitudes.
+#[doc(hidden)]
+pub fn best_ex_rescale_factor(abs_normalized: &[f32], ex_bits: u8) -> f32 {
+    let mut scratch = ExQuantizationScratch {
+        abs_normalized: abs_normalized.to_vec(),
+        ..Default::default()
+    };
+    best_ex_rescale_factor_with_scratch(&mut scratch, ex_bits)
+}
+
+fn best_ex_rescale_factor_with_scratch(scratch: &mut ExQuantizationScratch, ex_bits: u8) -> f32 {
+    let ExQuantizationScratch {
+        abs_normalized,
+        current_codes,
+        thresholds,
+        radix,
+        comparison,
+        offsets,
+    } = scratch;
     let max_value = abs_normalized
         .iter()
         .copied()
@@ -95,10 +245,10 @@ fn best_ex_rescale_factor(abs_normalized: &[f32], ex_bits: u8) -> f32 {
     let t_end = ((max_code + 10) as f32) / max_value;
     let t_start = t_end * EX_TIGHT_START[ex_bits as usize];
 
-    let mut current_codes = Vec::with_capacity(abs_normalized.len());
+    current_codes.clear();
     let mut squared_denominator = abs_normalized.len() as f32 * 0.25;
     let mut numerator = 0.0f32;
-    let mut thresholds = Vec::with_capacity(abs_normalized.len() * max_code);
+    thresholds.clear();
 
     for (idx, &value) in abs_normalized.iter().enumerate() {
         if value <= 0.0 || !value.is_finite() {
@@ -116,18 +266,24 @@ fn best_ex_rescale_factor(abs_normalized: &[f32], ex_bits: u8) -> f32 {
         let mut next = current + 1;
         while next <= max_code {
             let threshold = next as f32 / value;
-            if threshold < t_end {
-                thresholds.push((threshold, idx));
+            if threshold >= t_end {
+                // Thresholds increase with next, so no later event can enter
+                // the search interval. Keep the division unchanged at its edge.
+                break;
             }
+            debug_assert!(u32::try_from(idx).is_ok());
+            thresholds.push(((threshold.to_bits() as u64) << u32::BITS) | idx as u64);
             next += 1;
         }
     }
 
-    thresholds.sort_unstable_by(|(left, _), (right, _)| left.total_cmp(right));
+    sort_ex_thresholds(thresholds, radix, comparison, offsets, abs_normalized.len());
 
     let mut best_inner_product = numerator / squared_denominator.sqrt();
     let mut best_t = t_start;
-    for (threshold, idx) in thresholds {
+    for &packed_threshold in thresholds.iter() {
+        let threshold = f32::from_bits((packed_threshold >> u32::BITS) as u32);
+        let idx = packed_threshold as u32 as usize;
         current_codes[idx] += 1;
         let updated = current_codes[idx];
         squared_denominator += (2 * updated) as f32;
@@ -143,35 +299,106 @@ fn best_ex_rescale_factor(abs_normalized: &[f32], ex_bits: u8) -> f32 {
     best_t
 }
 
-fn quantize_ex_code(
+/// `|v_d| / ||v||` for every dimension, or `None` for a zero / non-finite
+/// vector (which encodes as all-zero ex codes).
+#[doc(hidden)]
+pub fn ex_abs_normalized(rotated: &[f32]) -> Option<Vec<f32>> {
+    let norm_squared = rotated.iter().map(|value| value * value).sum::<f32>();
+    if norm_squared <= f32::EPSILON || !norm_squared.is_finite() {
+        return None;
+    }
+    let norm = norm_squared.sqrt();
+    Some(rotated.iter().map(|value| value.abs() / norm).collect())
+}
+
+fn quantize_ex_code<F>(
     rotated: &[f32],
     ex_bits: u8,
     ex_code_dst: &mut [u8],
     ex_code_values_dst: &mut [u8],
-) -> f32 {
+    scratch: &mut ExQuantizationScratch,
+    mut visit: F,
+) -> f32
+where
+    F: FnMut(usize, f32, u8, u8),
+{
     debug_assert_eq!(rotated.len(), ex_code_values_dst.len());
     let norm_squared = rotated.iter().map(|value| value * value).sum::<f32>();
     if norm_squared <= f32::EPSILON || !norm_squared.is_finite() {
         ex_code_dst.fill(0);
         ex_code_values_dst.fill(0);
+        for (idx, &value) in rotated.iter().enumerate() {
+            visit(idx, value, u8::from(value.is_sign_positive()), 0);
+        }
         return 0.0;
     }
 
     let norm = norm_squared.sqrt();
-    let abs_normalized = rotated
-        .iter()
-        .map(|value| value.abs() / norm)
-        .collect::<Vec<_>>();
-    let t = best_ex_rescale_factor(&abs_normalized, ex_bits);
+    scratch.abs_normalized.clear();
+    scratch
+        .abs_normalized
+        .extend(rotated.iter().map(|value| value.abs() / norm));
+    let t = best_ex_rescale_factor_with_scratch(scratch, ex_bits);
+    quantize_ex_code_with_scale_and_visit(
+        rotated,
+        &scratch.abs_normalized,
+        ex_bits,
+        t,
+        ex_code_dst,
+        ex_code_values_dst,
+        visit,
+    )
+}
+
+/// Quantize the ex codes of one rotated residual with an explicit rescale
+/// factor `t` (normally the output of [`best_ex_rescale_factor`]). Writes the
+/// blocked-layout codes into `ex_code_dst`, the per-dim code values into
+/// `ex_code_values_dst`, and returns `sum_d rotated[d] * (full_code[d] + code_bias)`.
+#[doc(hidden)]
+pub fn quantize_ex_code_with_scale(
+    rotated: &[f32],
+    abs_normalized: &[f32],
+    ex_bits: u8,
+    t: f32,
+    ex_code_dst: &mut [u8],
+    ex_code_values_dst: &mut [u8],
+) -> f32 {
+    quantize_ex_code_with_scale_and_visit(
+        rotated,
+        abs_normalized,
+        ex_bits,
+        t,
+        ex_code_dst,
+        ex_code_values_dst,
+        |_, _, _, _| {},
+    )
+}
+
+#[inline]
+fn quantize_ex_code_with_scale_and_visit<F>(
+    rotated: &[f32],
+    abs_normalized: &[f32],
+    ex_bits: u8,
+    t: f32,
+    ex_code_dst: &mut [u8],
+    ex_code_values_dst: &mut [u8],
+    mut visit: F,
+) -> f32
+where
+    F: FnMut(usize, f32, u8, u8),
+{
+    debug_assert_eq!(rotated.len(), ex_code_values_dst.len());
+    debug_assert_eq!(rotated.len(), abs_normalized.len());
     let max_code = ((1u16 << ex_bits) - 1) as u8;
     let mask = max_code;
     let code_bias = -((1u32 << ex_bits) as f32 - 0.5);
     let mut residual_dot_code = 0.0f32;
 
-    for ((&value, &abs_value), ex_code_value) in rotated
+    for (idx, ((&value, &abs_value), ex_code_value)) in rotated
         .iter()
         .zip(abs_normalized.iter())
         .zip(ex_code_values_dst.iter_mut())
+        .enumerate()
     {
         let mut ex_code = ((t * abs_value) + EX_QUANTIZATION_EPSILON)
             .floor()
@@ -183,6 +410,7 @@ fn quantize_ex_code(
         let full_code = ((sign_code as u32) << ex_bits) + ex_code as u32;
         residual_dot_code += value * (full_code as f32 + code_bias);
         *ex_code_value = ex_code;
+        visit(idx, value, sign_code, ex_code);
     }
 
     crate::vector::bq::ex_dot::pack_blocked_row(ex_code_values_dst, ex_bits, ex_code_dst);
@@ -190,6 +418,139 @@ fn quantize_ex_code(
 }
 
 impl RabitQuantizer {
+    /// Encode each rotated row and consume its codes before reusing scratch.
+    pub(crate) fn quantize_with_factors<'c, 'o, I, F>(
+        &self,
+        vectors: &FixedSizeListArray,
+        destinations: I,
+        factors: F,
+    ) -> Result<RabitQuantizedBatch>
+    where
+        I: IndexedParallelIterator,
+        F: Fn(usize, I::Item) -> RabitRowFactors<'c, 'o> + Sync,
+    {
+        match vectors.value_type() {
+            DataType::Float16 => {
+                self.transform_with_factors::<Float16Type, I, F>(vectors, destinations, factors)
+            }
+            DataType::Float32 => {
+                self.transform_with_factors::<Float32Type, I, F>(vectors, destinations, factors)
+            }
+            DataType::Float64 => {
+                self.transform_with_factors::<Float64Type, I, F>(vectors, destinations, factors)
+            }
+            value_type => Err(Error::invalid_input(format!(
+                "Unsupported data type: {value_type:?}"
+            ))),
+        }
+    }
+
+    fn transform_with_factors<'c, 'o, T, I, F>(
+        &self,
+        vectors: &FixedSizeListArray,
+        destinations: I,
+        factors: F,
+    ) -> Result<RabitQuantizedBatch>
+    where
+        T: ArrowFloatType,
+        T::Native: AsPrimitive<f32> + Sync,
+        I: IndexedParallelIterator,
+        F: Fn(usize, I::Item) -> RabitRowFactors<'c, 'o> + Sync,
+    {
+        debug_assert_eq!(destinations.len(), vectors.len());
+        let values = vectors
+            .values()
+            .as_any()
+            .downcast_ref::<T::ArrayType>()
+            .ok_or_else(|| Error::invalid_input("RQ vector value type mismatch"))?;
+        let values = values.as_slice();
+        let dim = self.code_dim();
+        let ex_bits = rabit_ex_bits(self.num_bits())?;
+        let code_bytes = rabit_binary_code_bytes(dim);
+        let ex_code_bytes = if ex_bits == 0 {
+            0
+        } else {
+            crate::vector::bq::ex_dot::blocked_ex_code_bytes(dim, ex_bits)
+        };
+        // A one-byte stride keeps the same row traversal for one-bit quantizers.
+        let ex_stride = ex_code_bytes.max(1);
+        let mut codes = vec![0; vectors.len() * code_bytes];
+        let mut ex_codes = vec![0; vectors.len() * ex_stride];
+        let matrix_rotated = match self.rotation_type() {
+            RQRotationType::Matrix => {
+                let input = ndarray::ArrayView2::from_shape((vectors.len(), self.dim()), values)
+                    .map_err(|error| Error::invalid_input(error.to_string()))?;
+                Some(self.rotate_vectors::<T>(input.t()))
+            }
+            RQRotationType::Fast => None,
+        };
+        let signs =
+            (self.rotation_type() == RQRotationType::Fast).then(|| self.fast_rotation_signs());
+
+        codes
+            .par_chunks_mut(code_bytes)
+            .zip(ex_codes.par_chunks_mut(ex_stride))
+            .zip(destinations)
+            .zip(values.par_chunks_exact(self.dim()))
+            .enumerate()
+            .with_min_len(quantization_min_len(vectors.len()))
+            .for_each_init(
+                || {
+                    (
+                        vec![0.0f32; dim],
+                        vec![0u8; if ex_bits == 0 { 0 } else { dim }],
+                        ExQuantizationScratch::new(dim, ex_bits),
+                    )
+                },
+                |(rotated, ex_values, scratch),
+                 (row, (((code_dst, ex_dst), factor_dst), input))| {
+                    if let Some(matrix_rotated) = &matrix_rotated {
+                        for (dst, &value) in rotated.iter_mut().zip(matrix_rotated.column(row)) {
+                            *dst = value;
+                        }
+                    } else if let Some(signs) = signs {
+                        apply_fast_rotation(input, rotated, signs);
+                    }
+                    let mut row_factors = factors(row, factor_dst);
+                    code_dst.fill(0);
+                    let mut visit = |idx: usize, value, sign: u8, extra| {
+                        code_dst[idx / 8] |= sign << (idx % 8);
+                        row_factors.observe(idx, value, sign, extra);
+                    };
+                    let ex_dot = if ex_bits != 0 {
+                        quantize_ex_code(rotated, ex_bits, ex_dst, ex_values, scratch, visit)
+                    } else {
+                        for (idx, &value) in rotated.iter().enumerate() {
+                            visit(idx, value, u8::from(value.is_sign_positive()), 0);
+                        }
+                        0.0
+                    };
+                    row_factors.finish(ex_dot);
+                },
+            );
+
+        Ok(RabitQuantizedBatch {
+            binary_codes: Arc::new(FixedSizeListArray::try_new_from_values(
+                UInt8Array::from(codes),
+                code_bytes as i32,
+            )?),
+            ex_codes: if ex_bits != 0 {
+                Some(Arc::new(FixedSizeListArray::try_new_from_values(
+                    UInt8Array::from(ex_codes),
+                    ex_code_bytes as i32,
+                )?))
+            } else {
+                None
+            },
+            #[cfg(test)]
+            rotated_residuals: None,
+            #[cfg(test)]
+            ex_code_values: None,
+            #[cfg(test)]
+            ex_res_dot_dists: None,
+        })
+    }
+
     pub fn new<T: ArrowFloatType>(num_bits: u8, dim: i32) -> Self {
         Self::new_with_rotation::<T>(num_bits, dim, RQRotationType::default())
     }
@@ -263,6 +624,13 @@ impl RabitQuantizer {
             )));
         }
 
+        if metadata.rotation_type != params.rotation_type {
+            return Err(Error::invalid_input(format!(
+                "rabitq_model rotation_type={:?} does not match requested rotation_type={:?}",
+                metadata.rotation_type, params.rotation_type
+            )));
+        }
+
         let rotated_dim = metadata.rotated_dim();
         if rotated_dim != dim {
             return Err(Error::invalid_input(format!(
@@ -271,39 +639,7 @@ impl RabitQuantizer {
             )));
         }
 
-        match metadata.rotation_type {
-            RQRotationType::Fast => {
-                let signs = metadata.fast_rotation_signs.as_ref().ok_or_else(|| {
-                    Error::invalid_input(
-                        "rabitq_model fast rotation is missing fast_rotation_signs".to_string(),
-                    )
-                })?;
-                let expected_len = fast_rotation_signs_len(dim);
-                if signs.len() != expected_len {
-                    return Err(Error::invalid_input(format!(
-                        "rabitq_model fast_rotation_signs length={} does not match expected length={} for dimension={}",
-                        signs.len(),
-                        expected_len,
-                        dim
-                    )));
-                }
-            }
-            RQRotationType::Matrix => {
-                let rotate_mat = metadata.rotate_mat.as_ref().ok_or_else(|| {
-                    Error::invalid_input(
-                        "rabitq_model matrix rotation is missing rotate_mat".to_string(),
-                    )
-                })?;
-                if rotate_mat.len() != dim || rotate_mat.value_length() != dim as i32 {
-                    return Err(Error::invalid_input(format!(
-                        "rabitq_model matrix rotation shape=({}, {}) does not match vector dimension={}",
-                        rotate_mat.len(),
-                        rotate_mat.value_length(),
-                        dim
-                    )));
-                }
-            }
-        }
+        metadata.validate_for_build()?;
 
         Ok(Some(Self {
             metadata: metadata.clone(),
@@ -371,6 +707,217 @@ impl RabitQuantizer {
                     );
 
                 ndarray::Array2::from_shape_vec((code_dim, ncols).f(), rotated_data).unwrap()
+            }
+        }
+    }
+
+    /// Validate that `centroids` and this quantizer's rotation payload satisfy
+    /// every precondition required to rotate any centroid row without error or panic.
+    pub fn validate_centroid_rotation(&self, centroids: &FixedSizeListArray) -> Result<()> {
+        let dim = self.dim();
+        let value_len = centroids.value_length();
+        if value_len < 0 || value_len as usize != dim {
+            return Err(Error::invalid_input(format!(
+                "Vector dimension mismatch: {} != {}",
+                value_len, dim
+            )));
+        }
+
+        let value_type = centroids.value_type();
+        let values_len = match value_type {
+            DataType::Float16 => centroids
+                .values()
+                .as_any()
+                .downcast_ref::<arrow_array::Float16Array>()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Vector values have unexpected data type: {}",
+                        value_type
+                    ))
+                })?
+                .len(),
+            DataType::Float32 => centroids
+                .values()
+                .as_any()
+                .downcast_ref::<arrow_array::Float32Array>()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Vector values have unexpected data type: {}",
+                        value_type
+                    ))
+                })?
+                .len(),
+            DataType::Float64 => centroids
+                .values()
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Vector values have unexpected data type: {}",
+                        value_type
+                    ))
+                })?
+                .len(),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "Unsupported data type: {:?}",
+                    other
+                )));
+            }
+        };
+
+        let required_values = centroids
+            .offset()
+            .checked_add(centroids.len())
+            .and_then(|end| end.checked_mul(dim))
+            .ok_or_else(|| Error::invalid_input("Centroid array dimensions overflow usize"))?;
+        if required_values > values_len {
+            return Err(Error::invalid_input(format!(
+                "Centroid values buffer too short: need {}, got {}",
+                required_values, values_len
+            )));
+        }
+
+        let code_dim = self.code_dim();
+        match self.rotation_type() {
+            RQRotationType::Fast => {
+                let signs = self.metadata.fast_rotation_signs.as_ref().ok_or_else(|| {
+                    Error::invalid_input("RabitQ fast rotation is missing fast_rotation_signs")
+                })?;
+                let expected_len = fast_rotation_signs_len(code_dim);
+                if signs.len() != expected_len {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ fast_rotation_signs length={} does not match expected length={} for dimension={}",
+                        signs.len(),
+                        expected_len,
+                        code_dim
+                    )));
+                }
+            }
+            RQRotationType::Matrix => {
+                let rotate_mat = self.metadata.rotate_mat.as_ref().ok_or_else(|| {
+                    Error::invalid_input("RabitQ matrix rotation is missing rotate_mat")
+                })?;
+                if rotate_mat.len() != code_dim || rotate_mat.value_length() != code_dim as i32 {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ matrix rotation shape=({}, {}) does not match code_dim={}",
+                        rotate_mat.len(),
+                        rotate_mat.value_length(),
+                        code_dim
+                    )));
+                }
+                if rotate_mat.value_type() != value_type {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ matrix rotation value type {} does not match centroid value type {}",
+                        rotate_mat.value_type(),
+                        value_type
+                    )));
+                }
+                let expected_elems = code_dim.checked_mul(code_dim).ok_or_else(|| {
+                    Error::invalid_input("RabitQ matrix rotation dimensions overflow usize")
+                })?;
+                let mat_values_len = match value_type {
+                    DataType::Float16 => rotate_mat
+                        .values()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float16Array>()
+                        .ok_or_else(|| {
+                            Error::invalid_input("RabitQ rotate_mat values downcast failed")
+                        })?
+                        .len(),
+                    DataType::Float32 => rotate_mat
+                        .values()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float32Array>()
+                        .ok_or_else(|| {
+                            Error::invalid_input("RabitQ rotate_mat values downcast failed")
+                        })?
+                        .len(),
+                    DataType::Float64 => rotate_mat
+                        .values()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Float64Array>()
+                        .ok_or_else(|| {
+                            Error::invalid_input("RabitQ rotate_mat values downcast failed")
+                        })?
+                        .len(),
+                    _ => unreachable!("value_type validated above"),
+                };
+                if rotate_mat.offset() != 0 || mat_values_len != expected_elems {
+                    return Err(Error::invalid_input(format!(
+                        "RabitQ matrix rotation buffer length={} (offset={}) does not match expected {}",
+                        mat_values_len,
+                        rotate_mat.offset(),
+                        expected_elems
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rotate a single centroid row from a `FixedSizeListArray` that has already
+    /// passed [`Self::validate_centroid_rotation`].
+    ///
+    /// # Panics
+    /// Panics if `row_idx >= centroids.len()` or if `validate_centroid_rotation`
+    /// was not satisfied for `centroids`.
+    pub fn rotate_single_fsl_to_f32_validated(
+        &self,
+        centroids: &FixedSizeListArray,
+        row_idx: usize,
+    ) -> Box<[f32]> {
+        debug_assert!(row_idx < centroids.len());
+        match centroids.value_type() {
+            DataType::Float16 => {
+                self.rotate_single_fsl_to_f32_typed::<Float16Type>(centroids, row_idx)
+            }
+            DataType::Float32 => {
+                self.rotate_single_fsl_to_f32_typed::<Float32Type>(centroids, row_idx)
+            }
+            DataType::Float64 => {
+                self.rotate_single_fsl_to_f32_typed::<Float64Type>(centroids, row_idx)
+            }
+            dt => unreachable!("validated centroid value type must be float, got {:?}", dt),
+        }
+    }
+
+    fn rotate_single_fsl_to_f32_typed<T: ArrowFloatType>(
+        &self,
+        centroids: &FixedSizeListArray,
+        row_idx: usize,
+    ) -> Box<[f32]>
+    where
+        T::Native: AsPrimitive<f32>,
+    {
+        let dim = self.dim();
+        let code_dim = self.code_dim();
+        let values = centroids
+            .values()
+            .as_any()
+            .downcast_ref::<T::ArrayType>()
+            .expect("validated centroid values type")
+            .as_slice();
+        let start = (centroids.offset() + row_idx) * dim;
+        let row = &values[start..start + dim];
+        match self.rotation_type() {
+            RQRotationType::Fast => {
+                let signs = self.fast_rotation_signs();
+                let mut out = vec![0.0f32; code_dim];
+                apply_fast_rotation(row, &mut out, signs);
+                out.into_boxed_slice()
+            }
+            RQRotationType::Matrix => {
+                let rotate_mat = self.rotate_mat::<T>();
+                let rotate_mat = rotate_mat.slice(s![.., 0..dim]);
+                let vec_col = ndarray::ArrayView2::from_shape((dim, 1), row)
+                    .expect("validated centroid row shape");
+                let rotated = rotate_mat.dot(&vec_col);
+                rotated
+                    .iter()
+                    .map(|v| v.as_())
+                    .collect::<Vec<f32>>()
+                    .into_boxed_slice()
             }
         }
     }
@@ -645,9 +1192,20 @@ impl RabitQuantizer {
                 .zip(ex_code_values.par_chunks_mut(code_dim))
                 .zip(ex_res_dot_dists.par_iter_mut())
                 .zip(rotated_residuals.par_chunks(code_dim))
-                .for_each(|(((ex_dst, ex_values_dst), ex_dot_dst), rotated)| {
-                    *ex_dot_dst = quantize_ex_code(rotated, ex_bits, ex_dst, ex_values_dst);
-                });
+                .with_min_len(quantization_min_len(n))
+                .for_each_init(
+                    || ExQuantizationScratch::new(code_dim, ex_bits),
+                    |scratch, (((ex_dst, ex_values_dst), ex_dot_dst), rotated)| {
+                        *ex_dot_dst = quantize_ex_code(
+                            rotated,
+                            ex_bits,
+                            ex_dst,
+                            ex_values_dst,
+                            scratch,
+                            |_, _, _, _| {},
+                        );
+                    },
+                );
         }
 
         let binary_codes = UInt8Array::from(encoded_codes);
@@ -663,8 +1221,11 @@ impl RabitQuantizer {
                         .map(|array| Arc::new(array) as ArrayRef)
                 })
                 .transpose()?,
+            #[cfg(test)]
             ex_res_dot_dists,
+            #[cfg(test)]
             rotated_residuals: Some(rotated_residuals),
+            #[cfg(test)]
             ex_code_values,
         })
     }
@@ -823,7 +1384,7 @@ impl From<RabitQuantizer> for Quantizer {
 
 fn random_normal_matrix(n: usize) -> ndarray::Array2<f64> {
     let mut rng = rand::rng();
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = rand_distr::Normal::new(0.0, 1.0).expect("standard normal distribution");
     ndarray::Array2::from_shape_simple_fn((n, n), || normal.sample(&mut rng))
 }
 
@@ -883,6 +1444,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use approx::assert_relative_eq;
     use arrow::datatypes::Float32Type;
@@ -891,6 +1454,295 @@ mod tests {
     use rstest::rstest;
 
     use crate::vector::bq::storage::RABIT_BLOCKED_EX_CODE_COLUMN;
+
+    #[rstest::rstest]
+    #[case::one(1)]
+    #[case::three(3)]
+    #[case::five(5)]
+    #[case::seven(7)]
+    fn test_explicit_ex_scale_matches_native(#[case] ex_bits: u8) {
+        let rotated: Vec<f32> = (0..128).map(|i| ((i as f32 + 0.5) * 0.17).sin()).collect();
+        let abs_normalized = ex_abs_normalized(&rotated).unwrap();
+        let mut native_codes = vec![0; rotated.len() * ex_bits as usize / 8];
+        let mut native_values = vec![0; rotated.len()];
+        let native_dot = quantize_ex_code(
+            &rotated,
+            ex_bits,
+            &mut native_codes,
+            &mut native_values,
+            &mut ExQuantizationScratch::new(rotated.len(), ex_bits),
+            |_, _, _, _| {},
+        );
+        let mut explicit_codes = vec![0; native_codes.len()];
+        let mut explicit_values = vec![0; native_values.len()];
+        let explicit_dot = quantize_ex_code_with_scale(
+            &rotated,
+            &abs_normalized,
+            ex_bits,
+            best_ex_rescale_factor(&abs_normalized, ex_bits),
+            &mut explicit_codes,
+            &mut explicit_values,
+        );
+        assert_eq!(explicit_codes, native_codes);
+        assert_eq!(explicit_values, native_values);
+        assert_eq!(explicit_dot, native_dot);
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0.0)]
+    #[case::nan(f32::NAN)]
+    #[case::infinite(f32::INFINITY)]
+    fn test_ex_abs_normalized_rejects_invalid_norms(#[case] value: f32) {
+        assert!(ex_abs_normalized(&[value; 128]).is_none());
+    }
+
+    #[test]
+    fn test_rabit_build_params_default_num_bits() {
+        assert_eq!(RabitBuildParams::default().num_bits, 5);
+    }
+
+    fn reference_best_ex_rescale_factor(abs_normalized: &[f32], ex_bits: u8) -> f32 {
+        let max_value = abs_normalized
+            .iter()
+            .copied()
+            .filter(|value| value.is_finite())
+            .fold(0.0f32, f32::max);
+        if max_value <= 0.0 {
+            return 0.0;
+        }
+
+        let max_code = (1usize << ex_bits) - 1;
+        let t_end = ((max_code + 10) as f32) / max_value;
+        let t_start = t_end * EX_TIGHT_START[ex_bits as usize];
+        let mut current_codes = Vec::with_capacity(abs_normalized.len());
+        let mut squared_denominator = abs_normalized.len() as f32 * 0.25;
+        let mut numerator = 0.0f32;
+        let mut thresholds = Vec::with_capacity(abs_normalized.len() * max_code);
+
+        for (idx, &value) in abs_normalized.iter().enumerate() {
+            if value <= 0.0 || !value.is_finite() {
+                current_codes.push(0usize);
+                continue;
+            }
+            let current = ((t_start * value) + EX_QUANTIZATION_EPSILON)
+                .floor()
+                .clamp(0.0, max_code as f32) as usize;
+            current_codes.push(current);
+            squared_denominator += (current * current + current) as f32;
+            numerator += (current as f32 + 0.5) * value;
+
+            for next in (current + 1)..=max_code {
+                let threshold = next as f32 / value;
+                if threshold < t_end {
+                    thresholds.push((threshold, idx));
+                }
+            }
+        }
+
+        thresholds.sort_unstable_by(|(left, _), (right, _)| left.total_cmp(right));
+        let mut best_inner_product = numerator / squared_denominator.sqrt();
+        let mut best_t = t_start;
+        for (threshold, idx) in thresholds {
+            current_codes[idx] += 1;
+            let updated = current_codes[idx];
+            squared_denominator += (2 * updated) as f32;
+            numerator += abs_normalized[idx];
+            let current_inner_product = numerator / squared_denominator.sqrt();
+            if current_inner_product > best_inner_product {
+                best_inner_product = current_inner_product;
+                best_t = threshold;
+            }
+        }
+        best_t
+    }
+
+    #[test]
+    fn test_radix_sort_positive_f32_indices_matches_float_order() {
+        let mut values = (0..4096u32)
+            .map(|idx| {
+                let key = ((idx.wrapping_mul(2654435761) % 997) + 1) as f32 / 37.0;
+                ((key.to_bits() as u64) << u32::BITS) | idx as u64
+            })
+            .collect::<Vec<_>>();
+        let mut expected = values.clone();
+        expected.sort_by_key(|value| *value >> u32::BITS);
+
+        radix_sort_positive_f32_indices(&mut values, &mut Vec::new());
+
+        assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn test_best_ex_rescale_factor_matches_comparison_sort() {
+        let mut values = (0..1536u32)
+            .map(|idx| {
+                let mixed = idx
+                    .wrapping_mul(747796405)
+                    .wrapping_add(2891336453)
+                    .rotate_right((idx % 31) + 1);
+                (mixed as f32 / u32::MAX as f32) * 0.1
+            })
+            .collect::<Vec<_>>();
+        values[0] = 0.0;
+        values[1] = f32::NAN;
+        values[2] = f32::INFINITY;
+        values[3] = values[4];
+
+        let mut scratch = ExQuantizationScratch::default();
+        for ex_bits in 1..=8 {
+            for len in [1536, 0, 8, 768] {
+                scratch.abs_normalized.clear();
+                scratch.abs_normalized.extend_from_slice(&values[..len]);
+                let expected = reference_best_ex_rescale_factor(&values[..len], ex_bits);
+                let actual = best_ex_rescale_factor_with_scratch(&mut scratch, ex_bits);
+                assert_eq!(best_ex_rescale_factor(&values[..len], ex_bits), actual);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "ex_bits={ex_bits}, len={len}"
+                );
+            }
+            // Many dimensions exhaust the interval before reaching max_code.
+            let sparse = [1.0, f32::MIN_POSITIVE, 0.0, 0.001, 0.01, 0.1, 0.5, 0.9];
+            scratch.abs_normalized.clear();
+            scratch.abs_normalized.extend_from_slice(&sparse);
+            let expected = reference_best_ex_rescale_factor(&sparse, ex_bits);
+            let actual = best_ex_rescale_factor_with_scratch(&mut scratch, ex_bits);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "ex_bits={ex_bits}");
+        }
+    }
+
+    #[rstest]
+    #[case(8, 1)]
+    #[case(768, 15)]
+    #[case(32, 255)]
+    fn test_threshold_sort_preserves_complete_tie_order(
+        #[case] dim: usize,
+        #[case] max_code: usize,
+    ) {
+        let mut scratch = ExQuantizationScratch::default();
+        // Reuse buffers across different event counts, including the empty case.
+        for rows in [dim, dim / 2, 0, dim] {
+            let mut original = Vec::new();
+            for idx in 0..rows {
+                let value = (idx % 7 + 1) as f32;
+                for next in 1..=max_code {
+                    original.push((next as f32 / value, idx));
+                }
+            }
+            let mut actual = original
+                .iter()
+                .map(|&(key, idx)| ((key.to_bits() as u64) << 32) | idx as u64)
+                .collect::<Vec<_>>();
+            original.sort_unstable_by(|(left, _), (right, _)| left.total_cmp(right));
+            sort_ex_thresholds(
+                &mut actual,
+                &mut scratch.radix,
+                &mut scratch.comparison,
+                &mut scratch.offsets,
+                dim,
+            );
+            let expected = original
+                .iter()
+                .map(|&(key, idx)| ((key.to_bits() as u64) << 32) | idx as u64)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[rstest]
+    #[case::one_thread(1)]
+    #[case::eight_threads(8)]
+    #[case::thirty_two_threads(32)]
+    fn test_quantization_grain_preserves_parallel_jobs(#[case] threads: usize) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        for rows in [1, 63, 64, 65, 127, 128, 129, 8192] {
+            let jobs = AtomicUsize::new(0);
+            let mut values = vec![0usize; rows];
+            pool.install(|| {
+                values
+                    .par_iter_mut()
+                    .with_min_len(quantization_min_len(rows))
+                    .for_each_init(
+                        || jobs.fetch_add(1, Ordering::Relaxed),
+                        |_, value| *value += 1,
+                    );
+            });
+            assert!(values.iter().all(|&value| value == 1));
+            let jobs = jobs.load(Ordering::Relaxed);
+            assert!(jobs <= rows.min(threads * 8), "rows={rows}, jobs={jobs}");
+            if rows >= threads {
+                assert!(jobs >= threads, "rows={rows}, jobs={jobs}");
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::one_extra_bit(1)]
+    #[case::two_extra_bits(2)]
+    #[case::three_extra_bits(3)]
+    #[case::four_extra_bits(4)]
+    #[case::five_extra_bits(5)]
+    #[case::six_extra_bits(6)]
+    #[case::seven_extra_bits(7)]
+    #[case::eight_extra_bits(8)]
+    fn test_quantization_scratch_capacity_at_search_bounds(#[case] ex_bits: u8) {
+        let dim = 64;
+        let mut scratch = ExQuantizationScratch::new(dim, ex_bits);
+        let capacity = scratch.thresholds.capacity();
+        assert_eq!(scratch.comparison.capacity(), 0);
+        let max_code = (1usize << ex_bits) - 1;
+        let edge = max_code as f32 / (max_code + 10) as f32;
+        for ratio in [
+            0.0,
+            f32::MIN_POSITIVE,
+            0.01,
+            0.1,
+            0.5,
+            f32::from_bits(edge.to_bits() - 1),
+            edge,
+            f32::from_bits(edge.to_bits() + 1),
+            1.0,
+        ] {
+            scratch.abs_normalized.fill(ratio);
+            scratch.abs_normalized.resize(dim, ratio);
+            scratch.abs_normalized[0] = 1.0;
+            let expected = reference_best_ex_rescale_factor(&scratch.abs_normalized, ex_bits);
+            let actual = best_ex_rescale_factor_with_scratch(&mut scratch, ex_bits);
+            assert_eq!(actual.to_bits(), expected.to_bits(), "ratio={ratio}");
+            assert_eq!(scratch.thresholds.capacity(), capacity);
+            assert_eq!(scratch.radix.capacity(), capacity);
+            assert!(scratch.comparison.capacity() <= capacity);
+        }
+    }
+
+    #[test]
+    fn test_best_ex_rescale_factor_preserves_equal_threshold_order() {
+        let rotated = [0.75, 1.0, 0.0625, 0.5, 2.0 / 3.0, 0.75, 0.5, 2.0 / 3.0];
+        let norm = rotated
+            .iter()
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        let abs_normalized = rotated
+            .iter()
+            .map(|value| value.abs() / norm)
+            .collect::<Vec<_>>();
+
+        let expected = reference_best_ex_rescale_factor(&abs_normalized, 7);
+        let actual = best_ex_rescale_factor_with_scratch(
+            &mut ExQuantizationScratch {
+                abs_normalized,
+                ..Default::default()
+            },
+            7,
+        );
+
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
 
     #[rstest]
     #[case(8)]
@@ -1000,22 +1852,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_rabit_quantizer_reuses_supplied_rotation() {
+    #[rstest]
+    #[case::raw_query(3, RabitQueryEstimator::RawQuery)]
+    #[case::residual_query(1, RabitQueryEstimator::ResidualQuery)]
+    fn test_rabit_quantizer_reuses_supplied_rotation(
+        #[case] num_bits: u8,
+        #[case] query_estimator: RabitQueryEstimator,
+    ) {
         let vectors = Float32Array::from(vec![0.0f32; 4 * 32]);
         let fsl = FixedSizeListArray::try_new_from_values(vectors, 32).unwrap();
-        let supplied =
-            RabitQuantizer::new_with_rotation::<Float32Type>(3, 32, RQRotationType::Fast)
+        let mut supplied =
+            RabitQuantizer::new_with_rotation::<Float32Type>(num_bits, 32, RQRotationType::Fast)
                 .metadata(None);
+        supplied.query_estimator = query_estimator;
         let supplied_signs = supplied.fast_rotation_signs.clone();
 
-        let mut params = RQBuildParams::with_rotation_type(3, RQRotationType::Fast);
+        let mut params = RQBuildParams::with_rotation_type(num_bits, RQRotationType::Fast);
         params.rotation = Some(supplied);
 
         let quantizer = RabitQuantizer::build(&fsl, DistanceType::L2, &params).unwrap();
         let metadata = quantizer.metadata_ref();
-        assert_eq!(metadata.num_bits, 3);
+        assert_eq!(metadata.num_bits, num_bits);
         assert_eq!(metadata.rotation_type, RQRotationType::Fast);
+        assert_eq!(metadata.query_estimator, query_estimator);
         assert_eq!(metadata.fast_rotation_signs, supplied_signs);
     }
 
@@ -1043,6 +1902,26 @@ mod tests {
         params.rotation = Some(wrong_dim);
         let err = RabitQuantizer::build(&fsl, DistanceType::L2, &params).unwrap_err();
         assert!(err.to_string().contains("does not match vector dimension"));
+
+        let mut params = RQBuildParams::with_rotation_type(3, RQRotationType::Matrix);
+        params.rotation = Some(supplied.clone());
+        let err = RabitQuantizer::build(&fsl, DistanceType::L2, &params).unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("rotation_type=Fast does not match requested rotation_type=Matrix")
+        );
+
+        let mut residual_query = supplied.clone();
+        residual_query.query_estimator = RabitQueryEstimator::ResidualQuery;
+        let mut params = RQBuildParams::with_rotation_type(3, RQRotationType::Fast);
+        params.rotation = Some(residual_query);
+        let err = RabitQuantizer::build(&fsl, DistanceType::L2, &params).unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("query_estimator=residual_query requires num_bits=1, got 3")
+        );
 
         let mut wrong_sign_len = supplied;
         wrong_sign_len.fast_rotation_signs.as_mut().unwrap().pop();
@@ -1096,5 +1975,168 @@ mod tests {
             "{}",
             err
         );
+    }
+
+    #[test]
+    fn test_validate_centroid_rotation_rejects_malformed_inputs() {
+        let dim = 32usize;
+        let vectors = Float32Array::from((0..4 * dim).map(|i| i as f32 * 0.01).collect::<Vec<_>>());
+        let centroids = FixedSizeListArray::try_new_from_values(vectors, dim as i32).unwrap();
+
+        // Fast rotation: valid succeeds.
+        let fast_q = RabitQuantizer::build(
+            &centroids,
+            DistanceType::Cosine,
+            &RQBuildParams::with_rotation_type(3, RQRotationType::Fast),
+        )
+        .unwrap();
+        fast_q.validate_centroid_rotation(&centroids).unwrap();
+
+        // Wrong centroid width fails.
+        let bad_width =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 4 * 16]), 16)
+                .unwrap();
+        assert!(fast_q.validate_centroid_rotation(&bad_width).is_err());
+
+        // Non-float centroid type fails.
+        let bad_type = FixedSizeListArray::try_new_from_values(
+            arrow_array::Int32Array::from(vec![0i32; 4 * dim]),
+            dim as i32,
+        )
+        .unwrap();
+        assert!(fast_q.validate_centroid_rotation(&bad_type).is_err());
+
+        // Missing fast_rotation_signs fails.
+        let mut missing_signs = fast_q.metadata_ref().clone();
+        missing_signs.fast_rotation_signs = None;
+        let q_missing_signs = RabitQuantizer {
+            metadata: missing_signs,
+        };
+        assert!(
+            q_missing_signs
+                .validate_centroid_rotation(&centroids)
+                .is_err()
+        );
+
+        // Wrong fast_rotation_signs length fails.
+        let mut short_signs = fast_q.metadata_ref().clone();
+        short_signs.fast_rotation_signs.as_mut().unwrap().pop();
+        let q_short_signs = RabitQuantizer {
+            metadata: short_signs,
+        };
+        assert!(
+            q_short_signs
+                .validate_centroid_rotation(&centroids)
+                .is_err()
+        );
+
+        // Matrix rotation: valid succeeds.
+        let mat_q = RabitQuantizer::build(
+            &centroids,
+            DistanceType::Dot,
+            &RQBuildParams::with_rotation_type(3, RQRotationType::Matrix),
+        )
+        .unwrap();
+        mat_q.validate_centroid_rotation(&centroids).unwrap();
+
+        // Missing rotate_mat fails.
+        let mut missing_mat = mat_q.metadata_ref().clone();
+        missing_mat.rotate_mat = None;
+        let q_missing_mat = RabitQuantizer {
+            metadata: missing_mat,
+        };
+        assert!(
+            q_missing_mat
+                .validate_centroid_rotation(&centroids)
+                .is_err()
+        );
+
+        // Wrong rotate_mat shape fails.
+        let mut bad_shape_mat = mat_q.metadata_ref().clone();
+        bad_shape_mat.rotate_mat = Some(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 16 * 16]), 16)
+                .unwrap(),
+        );
+        let q_bad_shape = RabitQuantizer {
+            metadata: bad_shape_mat,
+        };
+        assert!(q_bad_shape.validate_centroid_rotation(&centroids).is_err());
+
+        // Mismatched rotate_mat element type vs centroids fails.
+        let f64_centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float64Array::from(vec![0.5f64; 4 * dim]),
+            dim as i32,
+        )
+        .unwrap();
+        assert!(mat_q.validate_centroid_rotation(&f64_centroids).is_err());
+    }
+
+    #[test]
+    fn test_rotate_single_fsl_to_f32_validated_matches_batch_rotate() {
+        let dim = 40usize; // non-power-of-two exercises Kac mixing too
+        let raw: Vec<f32> = (0..6 * dim)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.13)
+            .collect();
+        let f32_fsl =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(raw.clone()), dim as i32)
+                .unwrap();
+        let f16_fsl = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float16Array::from_iter_values(
+                raw.iter().copied().map(half::f16::from_f32),
+            ),
+            dim as i32,
+        )
+        .unwrap();
+        let f64_fsl = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float64Array::from_iter_values(raw.iter().copied().map(f64::from)),
+            dim as i32,
+        )
+        .unwrap();
+
+        for rotation_type in [RQRotationType::Fast, RQRotationType::Matrix] {
+            for fsl in [&f32_fsl, &f16_fsl, &f64_fsl] {
+                let q = RabitQuantizer::build(
+                    fsl,
+                    DistanceType::Dot,
+                    &RQBuildParams::with_rotation_type(5, rotation_type),
+                )
+                .unwrap();
+                q.validate_centroid_rotation(fsl).unwrap();
+                let batch = q.rotate_fsl_to_f32(fsl).unwrap();
+                let code_dim = q.code_dim();
+                for row in 0..fsl.len() {
+                    let single = q.rotate_single_fsl_to_f32_validated(fsl, row);
+                    let expected = &batch[row * code_dim..(row + 1) * code_dim];
+                    assert_eq!(single.len(), expected.len());
+                    for (a, b) in single.iter().zip(expected.iter()) {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "rotation_type={rotation_type:?} dt={} row={row}: {a} != {b}",
+                            fsl.value_type()
+                        );
+                    }
+                }
+                // Sliced FixedSizeListArray with non-zero offset also matches.
+                let sliced_arr = fsl.slice(2, 3);
+                let sliced = sliced_arr
+                    .as_any()
+                    .downcast_ref::<FixedSizeListArray>()
+                    .unwrap();
+                q.validate_centroid_rotation(sliced).unwrap();
+                for row in 0..sliced.len() {
+                    let single = q.rotate_single_fsl_to_f32_validated(sliced, row);
+                    let expected = &batch[(row + 2) * code_dim..(row + 3) * code_dim];
+                    for (a, b) in single.iter().zip(expected.iter()) {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "sliced rotation_type={rotation_type:?} dt={} row={row}: {a} != {b}",
+                            sliced.value_type()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
